@@ -1,0 +1,63 @@
+name: Rydr CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          cd backend
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Run migrations & pytest
+        env:
+          DATABASE_URL: sqlite:////tmp/rydr_ci.db
+        run: |
+          cd backend
+          alembic upgrade head
+          pytest -v app/tests/ --ignore=app/tests/benchmark_routing.py
+
+  frontend-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install dependencies
+        run: |
+          cd frontend
+          npm install
+      - name: Run TypeScript Compiler
+        run: |
+          cd frontend
+          npx tsc --noEmit
+
+  admin-cms-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install dependencies
+        run: |
+          cd admin-cms
+          npm install
+      - name: Build Admin CMS
+        run: |
+          cd admin-cms
+          npm run build

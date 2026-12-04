@@ -1,0 +1,114 @@
+from pydantic import BaseModel, Field
+from typing import List, Optional, Dict, Any
+
+
+class RoutingPreferences(BaseModel):
+    minimize_walking: bool = False
+    prefer_cheapest: bool = False
+    prefer_fastest: bool = True
+    max_transfers: Optional[int] = Field(default=None, ge=0, le=10)
+
+
+class JourneyLeg(BaseModel):
+    mode: str  # 'walk', 'danfo', 'brt', 'keke', 'bus', 'ferry'
+    start_name: str
+    end_name: str
+    start_lat: float
+    start_lng: float
+    end_lat: float
+    end_lng: float
+    departure_time: str
+    arrival_time: str
+    duration_minutes: int
+    distance_meters: int
+    polyline: Optional[str] = None
+    coordinates: List[List[float]] = Field(default_factory=list)  # [[lat, lng], ...]
+    route_id: Optional[str] = None
+    route_name: Optional[str] = None
+    operator: Optional[str] = None
+    wait_time_minutes: int = 0
+    fare_estimate: float = 0.0
+    fare_type: str = "model_estimate"  # verified, provider_estimate, model_estimate, user_confirmed
+    duration_type: str = "model_estimate"
+    instruction: Optional[str] = None
+    verification_status: str = "estimated"
+
+
+class Metric(BaseModel):
+    type: str
+    value: str
+    label: str
+
+
+class Badge(BaseModel):
+    label: str
+    color: str
+
+
+class TimelineItem(BaseModel):
+    mode: str
+    duration_minutes: int
+
+
+class JourneyObject(BaseModel):
+    id: str
+    summary: str
+    origin_name: Optional[str] = None
+    destination_name: Optional[str] = None
+    transport_modes: List[str] = Field(default_factory=list)
+    departure_time: str
+    arrival_time: str
+    metrics: List[Metric]
+    badges: List[Badge]
+    timeline: List[TimelineItem]
+    legs: List[JourneyLeg]
+    metadata: Optional[Dict[str, Any]] = None
+
+    # Internal Domain Fields
+    total_duration_minutes: int
+    total_walking_meters: int
+    total_fare: float
+    fare_type: str = "model_estimate"  # verified, provider_estimate, model_estimate, mixed
+    duration_type: str = "model_estimate"
+    number_of_transfers: int
+    confidence_score: float
+    explanation: str
+    provenance: Optional[Dict[str, Any]] = None
+
+    # Invalidation metadata
+    generated_at: str
+    expires_at: str
+    graph_snapshot_version: str
+    routing_algorithm_version: str
+
+    class Config:
+        from_attributes = True
+
+
+class RouteGenerationRequest(BaseModel):
+    origin_lat: float = Field(..., ge=-90.0, le=90.0)
+    origin_lng: float = Field(..., ge=-180.0, le=180.0)
+    origin_type: str = "Custom"
+    origin_bus_stop_id: Optional[str] = None
+    destination_id: Optional[str] = None
+    destination_lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    destination_lng: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    departure_time: Optional[str] = None  # ISO format, defaults to "Leave Now"
+    preferences: RoutingPreferences = Field(default_factory=RoutingPreferences)
+
+
+class RerouteRequest(BaseModel):
+    current_lat: float = Field(..., ge=-90.0, le=90.0)
+    current_lng: float = Field(..., ge=-180.0, le=180.0)
+    destination_id: Optional[str] = None
+    destination_lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    destination_lng: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    previous_journey_id: str = Field(..., min_length=1)
+    departure_time: Optional[str] = None
+    preferences: RoutingPreferences = Field(default_factory=RoutingPreferences)
+
+
+class RouteGenerationResponse(BaseModel):
+    journeys: List[JourneyObject]
+    data_source: str = "live_graph"
+    graph_snapshot_version: Optional[str] = None

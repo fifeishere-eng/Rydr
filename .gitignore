@@ -1,0 +1,131 @@
+# =============================================================================
+# Rydr Monorepo Root .gitignore
+# =============================================================================
+
+# --- Environment files (exclude all real env files; keep templates tracked) ---
+.env
+.env.*
+*.env
+!.env.example
+!**/.env.example
+!.env.template
+!**/.env.template
+
+# --- Secrets, private keys, certificates & credentials ---
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crt
+*.cer
+*.mobileprovision
+*service-account*.json
+*service_account*.json
+*firebase-adminsdk*.json
+*credentials*.json
+*secrets*.json
+google-services.json
+GoogleService-Info.plist
+.secrets/
+secrets/
+
+# --- Node.js & package manager caches ---
+node_modules/
+.npm/
+.npm-cache/
+.pnpm-store/
+.yarn/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# --- Python virtual environments, bytecode & test caches ---
+venv/
+.venv/
+env/
+ENV/
+virtualenv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.benchmarks/
+
+# --- Expo, React Native & Metro caches ---
+.expo/
+.expo-shared/
+.metro-health-check*
+expo-env.d.ts
+web-build/
+.kotlin/
+*.orig.*
+*.tsbuildinfo
+frontend/ios/
+frontend/android/
+
+# --- Build outputs & distribution folders ---
+dist/
+dist-ssr/
+build/
+out/
+.next/
+.vite/
+.turbo/
+.cache/
+coverage/
+
+# --- Local databases & generated runtime artifacts ---
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite3-journal
+*.pkl
+*.pickle
+rydr_graphs/
+
+# --- Temporary files & logs ---
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+*.log
+logs/
+
+# --- Backup archives & backup directories ---
+*.bak
+*.backup
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.rar
+*.7z
+*.bundle
+backup_assets/
+backups/
+
+# --- OS & IDE files ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
