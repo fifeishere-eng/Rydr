@@ -1,5 +1,21 @@
-from pydantic_settings import BaseSettings
-from typing import Optional
+from pathlib import Path
+from typing import List, Optional
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+
+
+def normalize_database_url(url: Optional[str]) -> Optional[str]:
+    """Normalize PostgreSQL URLs for SQLAlchemy 2.x + psycopg2 compatibility (including Neon)."""
+    if not url:
+        return None
+    cleaned = url.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("postgres://"):
+        return "postgresql://" + cleaned[len("postgres://") :]
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -7,16 +23,29 @@ class Settings(BaseSettings):
     VERSION: str = "1.0.0"
     API_V1_STR: str = "/api/v1"
     ENVIRONMENT: str = "development"
+    LOG_LEVEL: str = "INFO"
+
+    # CORS: comma-separated list of allowed browser origins for staging/production
+    # Example: https://rydr-admin.up.railway.app,https://admin.rydr.ng
+    CORS_ORIGINS: str = ""
 
     # Location Settings
     MAX_SNAP_DISTANCE_METERS: float = 1000.0  # 1 km by default
 
     # Auth & Security Settings
+    # FIREBASE_SERVICE_ACCOUNT accepts an inline JSON string (recommended for Railway secret variables)
+    # or a filesystem path to a service-account JSON file.
+    # Standard GOOGLE_APPLICATION_CREDENTIALS is also supported automatically.
     FIREBASE_SERVICE_ACCOUNT: Optional[str] = None
     ALLOW_DEV_AUTH_HEADER: bool = False  # Only enable explicitly for local non-Firebase development
 
     # Database Settings
+    # DATABASE_URL: Runtime application URL (e.g. Neon pooled connection string)
+    # DATABASE_DIRECT_URL: Direct PostgreSQL URL used by Alembic migrations (falls back to DATABASE_URL)
     DATABASE_URL: Optional[str] = None
+    DATABASE_DIRECT_URL: Optional[str] = None
+
+    # Legacy / Local Docker Compose PostgreSQL fallback settings
     POSTGRES_SERVER: str = "localhost"
     POSTGRES_USER: str = "busride_user"
     POSTGRES_PASSWORD: str = "busride_password"
@@ -25,15 +54,45 @@ class Settings(BaseSettings):
 
     @property
     def SQLALCHEMY_DATABASE_URI(self) -> str:
-        if self.DATABASE_URL:
-            return self.DATABASE_URL
+        normalized = normalize_database_url(self.DATABASE_URL)
+        if normalized:
+            return normalized
         return (
             f"postgresql://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
             f"@{self.POSTGRES_SERVER}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
         )
 
-    # Redis
+    @property
+    def ALEMBIC_DATABASE_URI(self) -> str:
+        direct = normalize_database_url(self.DATABASE_DIRECT_URL)
+        if direct:
+            return direct
+        return self.SQLALCHEMY_DATABASE_URI
+
+    # Redis (shared by FastAPI /ready check and Celery broker/result backend)
     REDIS_URL: str = "redis://localhost:6379/0"
+    REQUIRE_REDIS_FOR_READY: Optional[bool] = None
+
+    @property
+    def require_redis_ready(self) -> bool:
+        if self.REQUIRE_REDIS_FOR_READY is not None:
+            return self.REQUIRE_REDIS_FOR_READY
+        return self.ENVIRONMENT.lower() in ("staging", "production")
+
+    @property
+    def cors_origin_list(self) -> List[str]:
+        origins = [o.strip().rstrip("/") for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        if origins:
+            return origins
+        if self.ENVIRONMENT.lower() == "development":
+            return [
+                "http://localhost:5173",
+                "http://localhost:3000",
+                "http://localhost:8081",
+                "http://127.0.0.1:5173",
+                "http://127.0.0.1:8081",
+            ]
+        return []
 
     # Graph artifact storage directory
     GRAPH_ARTIFACT_DIR: str = "/tmp/rydr_graphs"
@@ -41,9 +100,10 @@ class Settings(BaseSettings):
     # External Provider Configuration (optional, disabled until credentials supplied)
     GOOGLE_MAPS_API_KEY: Optional[str] = None
 
-    class Config:
-        env_file = ".env"
-        extra = "ignore"
+    model_config = SettingsConfigDict(
+        env_file=(str(_BACKEND_DIR / ".env"), ".env"),
+        extra="ignore",
+    )
 
 
 settings = Settings()

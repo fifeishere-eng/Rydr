@@ -2,7 +2,7 @@ import sys
 import os
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import create_engine, pool
 from alembic import context
 
 # Add app to path so we can import models and config
@@ -24,8 +24,9 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
-def get_url():
-    return settings.SQLALCHEMY_DATABASE_URI
+def get_url() -> str:
+    """Use DATABASE_DIRECT_URL for Alembic migrations when configured, else fallback to SQLALCHEMY_DATABASE_URI."""
+    return settings.ALEMBIC_DATABASE_URI
 
 
 def include_object(object, name, type_, reflected, compare_to):
@@ -50,12 +51,9 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    """Run migrations in 'online' mode."""
-    configuration = config.get_section(config.config_ini_section) or {}
-    configuration["sqlalchemy.url"] = get_url()
-    connectable = engine_from_config(
-        configuration,
-        prefix="sqlalchemy.",
+    """Run migrations in 'online' mode using NullPool against the direct database URI."""
+    connectable = create_engine(
+        get_url(),
         poolclass=pool.NullPool,
     )
 

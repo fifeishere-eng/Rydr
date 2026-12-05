@@ -1,19 +1,43 @@
+import json
+import os
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from app.core.config import settings
+from app.core.logging import logger
+
+firebase_admin = None
+firebase_auth = None
+FIREBASE_AVAILABLE = False
 
 try:
-    import firebase_admin
-    from firebase_admin import auth as firebase_auth
+    import firebase_admin as _firebase_admin
+    from firebase_admin import auth as _firebase_auth, credentials as _firebase_credentials
 
-    try:
-        firebase_admin.initialize_app()
-    except ValueError:
-        pass
-    FIREBASE_AVAILABLE = True
-except Exception:
-    firebase_admin = None
-    firebase_auth = None
+    firebase_admin = _firebase_admin
+    firebase_auth = _firebase_auth
+
+    if firebase_admin._apps:
+        FIREBASE_AVAILABLE = True
+    else:
+        sa_value = (settings.FIREBASE_SERVICE_ACCOUNT or "").strip()
+        adc_path = (os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
+
+        if sa_value:
+            if sa_value.startswith("{"):
+                cred = _firebase_credentials.Certificate(json.loads(sa_value))
+            elif os.path.isfile(sa_value):
+                cred = _firebase_credentials.Certificate(sa_value)
+            else:
+                raise FileNotFoundError("Configured FIREBASE_SERVICE_ACCOUNT path does not exist")
+            firebase_admin.initialize_app(cred)
+            FIREBASE_AVAILABLE = True
+        elif adc_path and os.path.isfile(adc_path):
+            firebase_admin.initialize_app()
+            FIREBASE_AVAILABLE = True
+        else:
+            FIREBASE_AVAILABLE = False
+except Exception as exc:
+    logger.warning("Firebase Admin initialization skipped or failed (%s)", exc.__class__.__name__)
     FIREBASE_AVAILABLE = False
 
 security = HTTPBearer(auto_error=False)

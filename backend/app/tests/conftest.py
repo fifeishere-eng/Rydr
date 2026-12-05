@@ -5,9 +5,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-# Ensure settings/engine never attempt to connect to an unreachable local Postgres during test imports
+# Ensure settings/engine never attempt to connect to an unreachable or hosted Postgres during test imports
 _TEST_DB_FILE = os.path.join(tempfile.gettempdir(), f"rydr_pytest_{os.getpid()}.db")
 os.environ["DATABASE_URL"] = f"sqlite:///{_TEST_DB_FILE}"
+os.environ["DATABASE_DIRECT_URL"] = f"sqlite:///{_TEST_DB_FILE}"
 
 from app.main import app
 from app.models import Base

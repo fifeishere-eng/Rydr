@@ -2,11 +2,18 @@ import math
 import re
 from typing import Optional, Tuple
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import cast, func
+from sqlalchemy.types import UserDefinedType
 from app.models.transit import BusStop
-from app.models.base import make_wkt_point
 from app.schemas.location import OriginObject
 from app.core.config import settings
+
+
+class _PostgresGeography(UserDefinedType):
+    cache_ok = True
+
+    def get_col_spec(self, **kw):
+        return "geography"
 
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -47,17 +54,17 @@ class LocationService:
         dialect_name = self.db.bind.dialect.name if self.db.bind is not None else "sqlite"
 
         if dialect_name == "postgresql":
-            pt = make_wkt_point(lng, lat)
+            target_geom = func.ST_SetSRID(func.ST_MakePoint(lng, lat), 4326)
             nearest = (
                 self.db.query(
                     BusStop,
                     func.ST_Distance(
-                        func.ST_SetSRID(BusStop.geom, 4326).cast("geography"),
-                        func.ST_SetSRID(func.ST_GeomFromText(f"POINT({lng} {lat})"), 4326).cast("geography"),
+                        cast(func.ST_SetSRID(BusStop.geom, 4326), _PostgresGeography()),
+                        cast(target_geom, _PostgresGeography()),
                     ).label("distance"),
                 )
                 .filter(BusStop.status == "active")
-                .order_by(BusStop.geom.distance_centroid(pt))
+                .order_by(BusStop.geom.op("<->")(target_geom))
                 .first()
             )
             if not nearest:

@@ -19,6 +19,18 @@ def _is_postgresql() -> bool:
     return op.get_bind().dialect.name == "postgresql"
 
 
+def _geom_point_column_type():
+    """Use native GeoAlchemy2 Geometry on PostgreSQL (spatial_index=False; explicit GiST below)."""
+    if _is_postgresql():
+        try:
+            from geoalchemy2 import Geometry
+
+            return Geometry(geometry_type="POINT", srid=4326, spatial_index=False)
+        except ImportError:
+            pass
+    return GeoPoint()
+
+
 def upgrade() -> None:
     if _is_postgresql():
         op.execute("CREATE EXTENSION IF NOT EXISTS postgis")
@@ -226,7 +238,7 @@ def upgrade() -> None:
         sa.Column("stop_type", sa.String(), nullable=False, server_default="stop"),
         sa.Column("latitude", sa.Float(), nullable=True),
         sa.Column("longitude", sa.Float(), nullable=True),
-        sa.Column("geom", GeoPoint(), nullable=False),
+        sa.Column("geom", _geom_point_column_type(), nullable=False),
         sa.Column("status", sa.String(), nullable=False, server_default="active"),
         sa.Column("source_id", sa.String(), sa.ForeignKey("data_sources.id"), nullable=True),
         sa.Column("import_method", sa.String(), nullable=False, server_default="manual"),

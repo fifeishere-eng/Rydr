@@ -14,7 +14,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.11'
       - name: Install dependencies
         run: |
           cd backend
@@ -23,10 +23,11 @@ jobs:
       - name: Run migrations & pytest
         env:
           DATABASE_URL: sqlite:////tmp/rydr_ci.db
+          DATABASE_DIRECT_URL: sqlite:////tmp/rydr_ci.db
         run: |
           cd backend
           alembic upgrade head
-          pytest -v app/tests/ --ignore=app/tests/benchmark_routing.py
+          python -m pytest -v app/tests/ --ignore=app/tests/benchmark_routing.py
 
   frontend-typecheck:
     runs-on: ubuntu-latest

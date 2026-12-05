@@ -1,3 +1,5 @@
+import os
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -7,26 +9,55 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.exceptions import BusRideException, busride_exception_handler, general_exception_handler
+from app.core.logging import logger, setup_logging
+from app.core.security import FIREBASE_AVAILABLE
 from app.schemas.response import BaseResponse
-from app.core.logging import setup_logging
 
 setup_logging()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    os.makedirs(settings.GRAPH_ARTIFACT_DIR, exist_ok=True)
+    cors_origins = settings.cors_origin_list
+    logger.info(
+        "Rydr API starting (env=%s, version=%s, database_url_set=%s, direct_url_set=%s, "
+        "redis_configured=%s, firebase_ready=%s, cors_origins=%d)",
+        settings.ENVIRONMENT,
+        settings.VERSION,
+        bool(settings.DATABASE_URL),
+        bool(settings.DATABASE_DIRECT_URL),
+        not settings.REDIS_URL.startswith("redis://localhost"),
+        FIREBASE_AVAILABLE,
+        len(cors_origins),
+    )
+    if settings.ENVIRONMENT.lower() in ("staging", "production") and not cors_origins:
+        logger.warning(
+            "CORS_ORIGINS is empty in %s environment; browser cross-origin requests will be blocked.",
+            settings.ENVIRONMENT,
+        )
+    yield
+    logger.info("Rydr API shutting down cleanly")
+
 
 app = FastAPI(
     title="Rydr API",
     description="API for Rydr — public transportation discovery, route planning and navigation for Lagos, Nigeria",
     version=settings.VERSION,
+    lifespan=lifespan,
 )
 
 # Exception Handlers
 app.add_exception_handler(BusRideException, busride_exception_handler)
 app.add_exception_handler(Exception, general_exception_handler)
 
-# Set up CORS
+# Production-safe CORS: never combine wildcard '*' with allow_credentials=True
+_cors_origins = settings.cors_origin_list
+_allow_credentials = "*" not in _cors_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -51,32 +82,43 @@ def health_check():
 @app.get("/ready", response_model=BaseResponse[dict])
 def ready_check(db: Session = Depends(get_db)):
     db_ok = False
-    db_detail = "ok"
+    db_error_type = None
     try:
         db.execute(text("SELECT 1"))
         db_ok = True
     except Exception as exc:
-        db_detail = str(exc)
+        db_error_type = exc.__class__.__name__
+        logger.warning("Readiness DB check failed (%s)", db_error_type)
 
-    redis_status = "unavailable"
+    redis_ok = False
     try:
         import redis
 
-        r = redis.from_url(settings.REDIS_URL, socket_connect_timeout=0.5, socket_timeout=0.5)
-        if r.ping():
-            redis_status = "connected"
-    except Exception:
-        redis_status = "unavailable"
+        r = redis.from_url(settings.REDIS_URL, socket_connect_timeout=2.0, socket_timeout=2.0)
+        try:
+            if r.ping():
+                redis_ok = True
+        finally:
+            r.close()
+    except Exception as exc:
+        logger.warning("Readiness Redis check failed (%s)", exc.__class__.__name__)
+
+    redis_required = settings.require_redis_ready
+    is_ready = db_ok and (redis_ok or not redis_required)
 
     payload = {
-        "status": "ready" if db_ok else "not_ready",
-        "database": "connected" if db_ok else f"error: {db_detail}",
-        "redis": redis_status,
+        "status": "ready" if is_ready else "not_ready",
+        "database": "connected" if db_ok else f"unavailable ({db_error_type})",
+        "redis": "connected" if redis_ok else "unavailable",
     }
-    if not db_ok:
+    if not is_ready:
         return JSONResponse(
             status_code=503,
-            content=BaseResponse(success=False, message="Database not ready", data=payload).model_dump(),
+            content=BaseResponse(
+                success=False,
+                message="Service dependencies not ready",
+                data=payload,
+            ).model_dump(),
         )
     return BaseResponse(success=True, message="Ready", data=payload)
 
