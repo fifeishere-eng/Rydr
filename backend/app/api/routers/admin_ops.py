@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.security import require_admin_api_key
 from app.models.user import User
 from app.models.transit import (
     BusStop,
@@ -23,7 +24,11 @@ from app.services.graph.quality import GraphQualityAssessor
 from app.services.pipeline.adapters import EXTERNAL_PROVIDER_CATALOG
 from app.services.location_service import extract_coords
 
-router = APIRouter(prefix="/admin", tags=["Admin Operations"])
+router = APIRouter(
+    prefix="/admin",
+    tags=["Admin Operations"],
+    dependencies=[Depends(require_admin_api_key)],
+)
 
 
 # --- Schemas ---

@@ -18,17 +18,20 @@ setup_logging()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    os.makedirs(settings.GRAPH_ARTIFACT_DIR, exist_ok=True)
+    artifact_dir = settings.graph_artifact_dir
+    os.makedirs(artifact_dir, exist_ok=True)
     cors_origins = settings.cors_origin_list
     logger.info(
         "Rydr API starting (env=%s, version=%s, database_url_set=%s, direct_url_set=%s, "
-        "redis_configured=%s, firebase_ready=%s, cors_origins=%d)",
+        "redis_configured=%s, firebase_ready=%s, admin_key_configured=%s, graph_artifact_dir=%s, cors_origins=%d)",
         settings.ENVIRONMENT,
         settings.VERSION,
         bool(settings.DATABASE_URL),
         bool(settings.DATABASE_DIRECT_URL),
         not settings.REDIS_URL.startswith("redis://localhost"),
         FIREBASE_AVAILABLE,
+        bool((settings.RYDR_ADMIN_API_KEY or "").strip()),
+        artifact_dir,
         len(cors_origins),
     )
     if settings.ENVIRONMENT.lower() in ("staging", "production") and not cors_origins:

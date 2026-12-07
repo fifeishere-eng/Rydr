@@ -1,7 +1,8 @@
+import hmac
 import json
 import os
 from typing import Optional
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from app.core.config import settings
 from app.core.logging import logger
@@ -115,6 +116,39 @@ def get_optional_current_user(
         )
     decoded = verify_token(credentials)
     return get_current_user(decoded)
+
+
+def require_admin_api_key(
+    x_rydr_admin_key: Optional[str] = Header(default=None, alias="X-Rydr-Admin-Key"),
+) -> None:
+    """
+    Server-side API key guard for /api/v1/admin/* and /api/v1/admin/graph/* endpoints.
+    - Fails closed (503) if RYDR_ADMIN_API_KEY is missing or blank.
+    - Rejects requests without X-Rydr-Admin-Key (401).
+    - Rejects mismatched keys (403) using constant-time comparison.
+    - Never logs or echoes key material.
+    """
+    configured_key = (settings.RYDR_ADMIN_API_KEY or "").strip()
+    if not configured_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin API authentication is not configured in this environment",
+        )
+
+    if x_rydr_admin_key is None or not x_rydr_admin_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing admin API key",
+        )
+
+    if not hmac.compare_digest(
+        x_rydr_admin_key.encode("utf-8"),
+        configured_key.encode("utf-8"),
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid admin API key",
+        )
 
 
 def require_role(required_role: str):

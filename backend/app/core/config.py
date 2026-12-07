@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     # Standard GOOGLE_APPLICATION_CREDENTIALS is also supported automatically.
     FIREBASE_SERVICE_ACCOUNT: Optional[str] = None
     ALLOW_DEV_AUTH_HEADER: bool = False  # Only enable explicitly for local non-Firebase development
+    # Server-side API key required on /api/v1/admin/* via X-Rydr-Admin-Key (fails closed when unset/empty)
+    RYDR_ADMIN_API_KEY: Optional[str] = None
 
     # Database Settings
     # DATABASE_URL: Runtime application URL (e.g. Neon pooled connection string)
@@ -94,8 +96,13 @@ class Settings(BaseSettings):
             ]
         return []
 
-    # Graph artifact storage directory
+    # Graph artifact storage directory (set to /data/rydr_graphs when mounted on a Railway volume)
     GRAPH_ARTIFACT_DIR: str = "/tmp/rydr_graphs"
+
+    @property
+    def graph_artifact_dir(self) -> str:
+        cleaned = (self.GRAPH_ARTIFACT_DIR or "").strip()
+        return cleaned or "/tmp/rydr_graphs"
 
     # External Provider Configuration (optional, disabled until credentials supplied)
     GOOGLE_MAPS_API_KEY: Optional[str] = None

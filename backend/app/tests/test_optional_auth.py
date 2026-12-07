@@ -29,13 +29,14 @@ def _make_real_auth_client(db_session):
     return TestClient(app)
 
 
-def _seed_lagos_graph(client, db_session):
+def _seed_lagos_graph(db_session):
     importer = TransitImporter(db_session, CuratedRecordsAdapter())
     report = importer.import_data_with_report(json.dumps(LAGOS_CURATED_BASELINE), "rydr_curated_lagos_v1")
     assert report["success"] is True
     snapshot = TransitGraphBuilder(db_session).build_and_snapshot("rydr_curated_lagos_v1")
-    act = client.post(f"/api/v1/admin/graph/activate/{snapshot.id}")
-    assert act.status_code == 200
+    snapshot.status = "Active"
+    db_session.commit()
+    get_graph_provider().load_snapshot(snapshot)
     assert get_graph_provider().has_graph() is True
 
 
@@ -47,7 +48,7 @@ def test_anonymous_public_transit_endpoints_succeed_without_auth_header(db_sessi
     """
     with _make_real_auth_client(db_session) as client:
         try:
-            _seed_lagos_graph(client, db_session)
+            _seed_lagos_graph(db_session)
             # Guest creation still succeeds without minting a token
             guest_resp = client.post("/api/v1/auth/guest")
             assert guest_resp.status_code == 200

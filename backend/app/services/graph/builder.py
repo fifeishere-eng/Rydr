@@ -121,12 +121,20 @@ class TransitGraphBuilder:
             "density": round(nx.density(G), 6) if G.number_of_nodes() > 1 else 0.0,
         }
 
-        # 5. Serialize GraphML artifact safely
-        os.makedirs(settings.GRAPH_ARTIFACT_DIR, exist_ok=True)
+        # 5. Serialize GraphML artifact safely into configured persistent/local directory
+        artifact_dir = settings.graph_artifact_dir
+        os.makedirs(artifact_dir, exist_ok=True)
         snapshot_id = f"snap_{uuid.uuid4().hex[:8]}"
-        artifact_path = os.path.join(settings.GRAPH_ARTIFACT_DIR, f"{snapshot_id}.graphml")
+        artifact_path = os.path.join(artifact_dir, f"{snapshot_id}.graphml")
         if G.number_of_nodes() > 0:
-            nx.write_graphml(G, artifact_path)
+            tmp_path = os.path.join(artifact_dir, f".{snapshot_id}.{uuid.uuid4().hex[:6]}.tmp")
+            try:
+                nx.write_graphml(G, tmp_path)
+                os.replace(tmp_path, artifact_path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                raise
 
         # 6. Persist GraphSnapshot record
         snapshot = GraphSnapshot(

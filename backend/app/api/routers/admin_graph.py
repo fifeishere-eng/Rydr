@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.security import require_admin_api_key
 from app.services.pipeline.adapters import (
     CustomJSONAdapter,
     CustomCSVAdapter,
@@ -19,7 +20,7 @@ from app.services.graph.quality import GraphQualityAssessor
 from app.services.routing.graph_provider import get_graph_provider
 from app.models.graph import GraphSnapshot
 
-router = APIRouter(tags=["Admin Graph"])
+router = APIRouter(tags=["Admin Graph"], dependencies=[Depends(require_admin_api_key)])
 
 
 class ImportRequest(BaseModel):

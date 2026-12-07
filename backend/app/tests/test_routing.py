@@ -2,6 +2,7 @@ import json
 from datetime import datetime
 import networkx as nx
 
+from app.core import security as security_mod
 from app.services.routing.generation import RouteGenerationEngine
 from app.services.routing.scoring import RouteScoringEngine
 from app.services.routing.builder import JourneyBuilder
@@ -90,14 +91,19 @@ def test_routing_engine_alternatives_and_builder():
     assert "CHEAPEST" in all_badge_labels
 
 
-def test_routing_and_rerouting_api_with_seeded_lagos_graph(client, db_session):
+def test_routing_and_rerouting_api_with_seeded_lagos_graph(client, db_session, monkeypatch):
+    monkeypatch.setattr(security_mod.settings, "RYDR_ADMIN_API_KEY", "test-admin-key-routing")
+
     # Seed curated Lagos baseline -> build -> activate via real DB + GraphML pipeline
     importer = TransitImporter(db_session, CuratedRecordsAdapter())
     report = importer.import_data_with_report(json.dumps(LAGOS_CURATED_BASELINE), "rydr_curated_lagos_v1")
     assert report["success"] is True
 
     snapshot = TransitGraphBuilder(db_session).build_and_snapshot("rydr_curated_lagos_v1")
-    act = client.post(f"/api/v1/admin/graph/activate/{snapshot.id}")
+    act = client.post(
+        f"/api/v1/admin/graph/activate/{snapshot.id}",
+        headers={"X-Rydr-Admin-Key": "test-admin-key-routing"},
+    )
     assert act.status_code == 200
     assert get_graph_provider().has_graph() is True
 
