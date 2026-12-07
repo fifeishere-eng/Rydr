@@ -5,7 +5,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_optional_current_user
 from app.schemas.response import BaseResponse
 from app.schemas.journey import RouteGenerationRequest, RerouteRequest, RouteGenerationResponse
 from app.services.routing.graph_provider import get_graph_provider
@@ -37,7 +37,7 @@ def _ensure_graph_loaded(db: Session):
 @router.post("/generate", response_model=BaseResponse[RouteGenerationResponse])
 def generate_routes(
     request: RouteGenerationRequest,
-    current_user: dict = Depends(get_current_user),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
     start_time = time.time()
@@ -100,7 +100,7 @@ def generate_routes(
 @router.post("/reroute", response_model=BaseResponse[RouteGenerationResponse])
 def reroute_journey(
     request: RerouteRequest,
-    current_user: dict = Depends(get_current_user),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
     """

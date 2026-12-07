@@ -1,12 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_current_user, get_optional_current_user
 from app.schemas.response import BaseResponse
 from app.schemas.search import SearchResponse, SearchResult, SearchHistoryRequest
 from app.services.search.pipeline import SearchPipeline
 from app.services.auth_service import AuthService
-from typing import List
+from typing import List, Optional
 
 router = APIRouter(prefix="/search", tags=["Search"])
 
@@ -17,7 +17,9 @@ def get_user_id(current_user: dict, db: Session) -> str:
         raise HTTPException(status_code=404, detail="User not found")
     return user.id
 
-def get_optional_user_id(current_user: dict, db: Session):
+def get_optional_user_id(current_user: Optional[dict], db: Session) -> Optional[str]:
+    if not current_user or not current_user.get("uid"):
+        return None
     auth_service = AuthService(db)
     user = auth_service.get_user_by_firebase_uid(current_user["uid"])
     return user.id if user else None
@@ -26,7 +28,7 @@ def get_optional_user_id(current_user: dict, db: Session):
 @router.get("", response_model=BaseResponse[SearchResponse])
 def search_destinations(
     q: str = Query(..., description="The search query"),
-    current_user: dict = Depends(get_current_user),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
     user_id = get_optional_user_id(current_user, db)

@@ -1,7 +1,8 @@
+from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_optional_current_user
 from app.schemas.response import BaseResponse
 from app.schemas.location import OriginObject
 from app.services.location_service import LocationService
@@ -13,7 +14,7 @@ def resolve_origin(
     lat: float = Query(..., description="Latitude of the location"),
     lng: float = Query(..., description="Longitude of the location"),
     accuracy: float = Query(..., description="Accuracy of the location in meters"),
-    current_user: dict = Depends(get_current_user),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
     service = LocationService(db)

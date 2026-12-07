@@ -1,6 +1,7 @@
 import json
 import os
-from fastapi import Depends, HTTPException, status
+from typing import Optional
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from app.core.config import settings
 from app.core.logging import logger
@@ -44,14 +45,14 @@ security = HTTPBearer(auto_error=False)
 
 
 def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    if credentials is None or not credentials.credentials:
+    if credentials is None or not credentials.credentials.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication credentials were not provided",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    token = credentials.credentials
+    token = credentials.credentials.strip()
 
     # Explicit opt-in dev token format ONLY when ALLOW_DEV_AUTH_HEADER=true in non-production
     if (
@@ -91,6 +92,29 @@ def get_current_user(decoded_token: dict = Depends(verify_token)):
     if not uid:
         raise HTTPException(status_code=401, detail="User not found")
     return decoded_token
+
+
+def get_optional_current_user(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> Optional[dict]:
+    """
+    Optional authentication for public transit discovery and routing endpoints:
+    - Missing Authorization header -> returns None (allows guest/anonymous transit access).
+    - Present Authorization header -> enforces full token validation and raises 401/503 on
+      malformed, invalid, expired, or unverified tokens (never silently downgrades to anonymous).
+    """
+    raw_auth = request.headers.get("authorization")
+    if raw_auth is None or not raw_auth.strip():
+        return None
+    if credentials is None or not credentials.credentials.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    decoded = verify_token(credentials)
+    return get_current_user(decoded)
 
 
 def require_role(required_role: str):
