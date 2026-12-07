@@ -2,8 +2,7 @@ import { create } from 'zustand';
 import * as Location from 'expo-location';
 import { SafeStorage as SecureStore } from '../utils/storage';
 import { apiClient } from '../api/client';
-import { useSettingsStore } from './useSettingsStore';
-import { APP_CONFIG } from '../config/appConfig';
+import { isDemoFallbackAllowed } from './useSettingsStore';
 import { Analytics } from '../utils/analytics';
 import { LocationQualityEvaluator } from '../utils/LocationQualityEvaluator';
 
@@ -90,8 +89,7 @@ export const useLocationStore = create<LocationState>((set) => ({
         }
       }
 
-      const allowDemo =
-        APP_CONFIG.ENVIRONMENT !== 'production' && useSettingsStore.getState().demoFallbackEnabled;
+      const allowDemo = isDemoFallbackAllowed();
 
       if (!finalLocation) {
         if (!allowDemo) {
@@ -130,20 +128,30 @@ export const useLocationStore = create<LocationState>((set) => ({
         const originObj: OriginObject = { ...response.data.data, isDemoData: false };
         await SecureStore.setItemAsync('cached_origin_object', JSON.stringify(originObj));
         set({ status: 'SUCCESS', originObject: originObj, isRetrying: false });
-      } catch {
+      } catch (error: any) {
+        if (!allowDemo) {
+          set({
+            status: 'ERROR',
+            isRetrying: false,
+            errorMessage:
+              error?.response?.data?.message ||
+              'Unable to resolve your location with the Rydr server. Please retry or choose a starting stop manually.',
+          });
+          return;
+        }
         const fallbackOrigin: OriginObject = {
-          id: allowDemo ? 'lag-yaba' : null,
-          name: allowDemo ? 'Yaba Bus Terminal (Preview Origin)' : `GPS (${finalLocation.coords.latitude.toFixed(4)}, ${finalLocation.coords.longitude.toFixed(4)})`,
+          id: 'lag-yaba',
+          name: 'Yaba Bus Terminal (Preview Origin)',
           latitude: finalLocation.coords.latitude,
           longitude: finalLocation.coords.longitude,
-          type: allowDemo ? 'Bus Stop' : 'Custom',
+          type: 'Bus Stop',
           accuracy_meters: finalLocation.coords.accuracy || 25,
-          snapped: allowDemo,
-          distance_to_bus_stop: allowDemo ? 0 : null,
-          bus_stop_id: allowDemo ? 'lag-yaba' : null,
+          snapped: true,
+          distance_to_bus_stop: 0,
+          bus_stop_id: 'lag-yaba',
           confidence_score: 0.85,
-          resolved_address: allowDemo ? 'Yaba, Lagos Mainland' : 'Current GPS Coordinate',
-          isDemoData: allowDemo,
+          resolved_address: 'Yaba, Lagos Mainland',
+          isDemoData: true,
         };
         await SecureStore.setItemAsync('cached_origin_object', JSON.stringify(fallbackOrigin));
         set({ status: 'SUCCESS', originObject: fallbackOrigin, isRetrying: false });

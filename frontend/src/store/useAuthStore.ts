@@ -1,6 +1,14 @@
 import { create } from 'zustand';
-import { SafeStorage as SecureStore } from '../utils/storage';
+import { SafeStorage } from '../utils/storage';
 import { apiClient } from '../api/client';
+import { APP_CONFIG } from '../config/appConfig';
+import {
+  USER_TOKEN_STORAGE_KEY,
+  clearStaleDevToken,
+  isDevAuthToken,
+  shouldBlockDevTokens,
+} from '../utils/authToken';
+import { isDemoFallbackAllowed } from './useSettingsStore';
 
 export interface User {
   id: string;
@@ -16,7 +24,7 @@ interface AuthState {
   token: string | null;
   isAuthenticated: boolean;
   isLoading: boolean;
-  
+
   // Actions
   syncUser: (firebaseToken: string, uid: string, email?: string, fullName?: string, provider?: string) => Promise<void>;
   createGuestSession: () => Promise<void>;
@@ -34,19 +42,19 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   syncUser: async (firebaseToken, uid, email, fullName, provider) => {
     try {
       set({ isLoading: true });
-      await SecureStore.setItemAsync('userToken', firebaseToken); // Store token for apiClient interceptor
-      
+      await SafeStorage.setItemAsync(USER_TOKEN_STORAGE_KEY, firebaseToken);
+
       const response = await apiClient.post('/auth/sync', {
         firebase_uid: uid,
         email: email,
         full_name: fullName,
         auth_provider: provider,
-        is_guest: false
+        is_guest: false,
       });
-      
+
       const user = response.data.data;
-      await SecureStore.setItemAsync('userData', JSON.stringify(user));
-      
+      await SafeStorage.setItemAsync('userData', JSON.stringify(user));
+
       set({ user, token: firebaseToken, isAuthenticated: true, isLoading: false });
     } catch (error) {
       set({ isLoading: false });
@@ -57,22 +65,32 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   createGuestSession: async () => {
     try {
       set({ isLoading: true });
+      // Remove any stale dev: token from SafeStorage before issuing guest/subsequent requests
+      await clearStaleDevToken(SafeStorage);
+
       const response = await apiClient.post('/auth/guest');
       const guestUser = response.data.data;
-      
-      await SecureStore.setItemAsync('userData', JSON.stringify(guestUser));
+
+      // Guest sessions do not carry a Bearer token; clear userToken without touching settings/onboarding
+      await SafeStorage.deleteItemAsync(USER_TOKEN_STORAGE_KEY);
+      await SafeStorage.setItemAsync('userData', JSON.stringify(guestUser));
       set({ user: guestUser, token: null, isAuthenticated: false, isLoading: false });
     } catch (error) {
-      console.warn("API failed, using Mock Guest Session");
+      if (!isDemoFallbackAllowed()) {
+        set({ isLoading: false });
+        throw error;
+      }
+      console.warn('API failed, using Mock Guest Session (dev demo fallback)');
       const mockGuest: User = {
         id: `mock-guest-${Date.now()}`,
         email: null,
-        full_name: "Mock Guest User",
+        full_name: 'Mock Guest User',
         is_guest: true,
-        firebase_uid: "mock-uid",
-        onboarding_completed: false
+        firebase_uid: 'mock-uid',
+        onboarding_completed: false,
       };
-      await SecureStore.setItemAsync('userData', JSON.stringify(mockGuest));
+      await SafeStorage.deleteItemAsync(USER_TOKEN_STORAGE_KEY);
+      await SafeStorage.setItemAsync('userData', JSON.stringify(mockGuest));
       set({ user: mockGuest, token: null, isAuthenticated: false, isLoading: false });
     }
   },
@@ -80,11 +98,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   upgradeGuest: async (firebaseToken, uid, email, fullName, provider) => {
     try {
       const { user } = get();
-      if (!user || !user.is_guest) throw new Error("No active guest session to upgrade.");
+      if (!user || !user.is_guest) throw new Error('No active guest session to upgrade.');
 
       set({ isLoading: true });
-      await SecureStore.setItemAsync('userToken', firebaseToken);
-      
+      await SafeStorage.setItemAsync(USER_TOKEN_STORAGE_KEY, firebaseToken);
+
       const response = await apiClient.post('/auth/upgrade', {
         new_firebase_uid: uid,
         old_guest_id: user.id,
@@ -94,8 +112,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       });
 
       const upgradedUser = response.data.data;
-      await SecureStore.setItemAsync('userData', JSON.stringify(upgradedUser));
-      
+      await SafeStorage.setItemAsync('userData', JSON.stringify(upgradedUser));
+
       set({ user: upgradedUser, token: firebaseToken, isAuthenticated: true, isLoading: false });
     } catch (error) {
       set({ isLoading: false });
@@ -104,26 +122,35 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   logout: async () => {
-    await SecureStore.deleteItemAsync('userToken');
-    await SecureStore.deleteItemAsync('userData');
+    await SafeStorage.deleteItemAsync(USER_TOKEN_STORAGE_KEY);
+    await SafeStorage.deleteItemAsync('userData');
     set({ user: null, token: null, isAuthenticated: false, isLoading: false });
   },
 
   restoreSession: async () => {
     try {
-      const token = await SecureStore.getItemAsync('userToken');
-      const userDataStr = await SecureStore.getItemAsync('userData');
-      
+      let token = await SafeStorage.getItemAsync(USER_TOKEN_STORAGE_KEY);
+      const userDataStr = await SafeStorage.getItemAsync('userData');
+
+      if (shouldBlockDevTokens(APP_CONFIG.ENVIRONMENT) && isDevAuthToken(token)) {
+        await SafeStorage.deleteItemAsync(USER_TOKEN_STORAGE_KEY);
+        token = null;
+      }
+
       if (token && userDataStr) {
         set({ user: JSON.parse(userDataStr), token, isAuthenticated: true, isLoading: false });
       } else if (userDataStr) {
-        // Might be a guest session
-        const user = JSON.parse(userDataStr);
-        set({ user, token: null, isAuthenticated: !user.is_guest, isLoading: false });
+        const user: User = JSON.parse(userDataStr);
+        if (user.is_guest) {
+          set({ user, token: null, isAuthenticated: false, isLoading: false });
+        } else {
+          // Stale non-guest session without a valid token — return cleanly to welcome/auth flow
+          set({ user: null, token: null, isAuthenticated: false, isLoading: false });
+        }
       } else {
         set({ isLoading: false });
       }
-    } catch (e) {
+    } catch {
       set({ isLoading: false });
     }
   },

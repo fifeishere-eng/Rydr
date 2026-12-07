@@ -43,16 +43,20 @@ export const useSettingsStore = create<SettingsState>((set) => ({
       set({
         themePreference: validTheme,
         voiceGuidanceEnabled: savedVoice === null ? true : savedVoice === 'true',
-        demoFallbackEnabled:
-          APP_CONFIG.ENVIRONMENT === 'production'
-            ? false
-            : savedDemo === null
-              ? APP_CONFIG.ALLOW_DEMO_FALLBACK_DEFAULT
-              : savedDemo === 'true',
+        demoFallbackEnabled: APP_CONFIG.DEMO_FALLBACK_LOCKED_OFF
+          ? false
+          : savedDemo === null
+            ? APP_CONFIG.ALLOW_DEMO_FALLBACK_DEFAULT
+            : savedDemo === 'true',
         isHydrated: true,
       });
     } catch {
-      set({ isHydrated: true });
+      set({
+        demoFallbackEnabled: APP_CONFIG.DEMO_FALLBACK_LOCKED_OFF
+          ? false
+          : APP_CONFIG.ALLOW_DEMO_FALLBACK_DEFAULT,
+        isHydrated: true,
+      });
     }
   },
 
@@ -67,8 +71,12 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   },
 
   setDemoFallbackEnabled: async (enabled) => {
-    const safeEnabled = APP_CONFIG.ENVIRONMENT === 'production' ? false : enabled;
+    const safeEnabled = APP_CONFIG.DEMO_FALLBACK_LOCKED_OFF ? false : enabled;
     set({ demoFallbackEnabled: safeEnabled });
     await SafeStorage.setItemAsync(STORAGE_KEYS.DEMO_FALLBACK, String(safeEnabled));
   },
 }));
+
+export function isDemoFallbackAllowed(): boolean {
+  return !APP_CONFIG.DEMO_FALLBACK_LOCKED_OFF && useSettingsStore.getState().demoFallbackEnabled;
+}

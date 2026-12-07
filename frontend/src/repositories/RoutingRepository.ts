@@ -1,7 +1,6 @@
 import { apiClient } from '../api/client';
 import { JourneyObject, RoutingPreferences, RouteGenerationResult } from '../types/routing';
-import { useSettingsStore } from '../store/useSettingsStore';
-import { APP_CONFIG } from '../config/appConfig';
+import { isDemoFallbackAllowed } from '../store/useSettingsStore';
 import { MOCK_TRANSIT_ENV } from '../utils/mock-data';
 
 export interface RouteQueryParams {
@@ -79,8 +78,7 @@ export class RoutingRepository {
         graphSnapshotVersion: payload?.graph_snapshot_version || journeys[0].graph_snapshot_version,
       };
     } catch (error: any) {
-      const allowDemo =
-        APP_CONFIG.ENVIRONMENT !== 'production' && useSettingsStore.getState().demoFallbackEnabled;
+      const allowDemo = isDemoFallbackAllowed();
 
       if (!allowDemo) {
         return {

@@ -2,8 +2,7 @@ import { create } from 'zustand';
 import { SafeStorage as SecureStore } from '../utils/storage';
 import { apiClient } from '../api/client';
 import { useAuthStore } from './useAuthStore';
-import { useSettingsStore } from './useSettingsStore';
-import { APP_CONFIG } from '../config/appConfig';
+import { isDemoFallbackAllowed } from './useSettingsStore';
 import { Analytics } from '../utils/analytics';
 import { MOCK_TRANSIT_ENV } from '../utils/mock-data';
 
@@ -59,8 +58,7 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
       if (user.is_guest) {
         const localRecentStr = await SecureStore.getItemAsync('local_recent_destinations');
         const localSavedStr = await SecureStore.getItemAsync('local_saved_locations');
-        const allowDemo =
-          APP_CONFIG.ENVIRONMENT !== 'production' && useSettingsStore.getState().demoFallbackEnabled;
+        const allowDemo = isDemoFallbackAllowed();
 
         const saved = localSavedStr
           ? JSON.parse(localSavedStr)
@@ -140,7 +138,23 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
         });
 
         Analytics.logEvent('Dashboard_Viewed', { mode: 'authenticated' });
-      } catch {
+      } catch (err: any) {
+        const statusCode = err?.response?.status;
+        if (statusCode === 401 || statusCode === 403 || statusCode === 503) {
+          set({
+            activeJourneys: [],
+            recentDestinations: [],
+            savedLocations: [],
+            isLoading: false,
+            isOffline: false,
+            isDemoData: false,
+            error:
+              statusCode === 503
+                ? 'Account sync is temporarily unavailable. You can still search routes or continue as a guest.'
+                : 'Your session needs authentication to sync saved stops and history.',
+          });
+          return;
+        }
         const cachedStr = await SecureStore.getItemAsync('cached_dashboard');
         if (cachedStr) {
           const data = JSON.parse(cachedStr);
@@ -154,8 +168,7 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
           });
           Analytics.logEvent('Dashboard_Viewed', { mode: 'offline_cache' });
         } else {
-          const allowDemo =
-            APP_CONFIG.ENVIRONMENT !== 'production' && useSettingsStore.getState().demoFallbackEnabled;
+          const allowDemo = isDemoFallbackAllowed();
           if (allowDemo) {
             set({
               activeJourneys: [],

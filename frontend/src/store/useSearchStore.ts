@@ -2,8 +2,7 @@ import { create } from 'zustand';
 import { SafeStorage as SecureStore } from '../utils/storage';
 import { apiClient } from '../api/client';
 import { useAuthStore } from './useAuthStore';
-import { useSettingsStore } from './useSettingsStore';
-import { APP_CONFIG } from '../config/appConfig';
+import { isDemoFallbackAllowed } from './useSettingsStore';
 import { Analytics } from '../utils/analytics';
 import { MOCK_TRANSIT_ENV } from '../utils/mock-data';
 
@@ -99,8 +98,7 @@ export const useSearchStore = create<SearchState>((set, get) => ({
         if (error.name === 'AbortError' || error.name === 'CanceledError') {
           return;
         }
-        const allowDemo =
-          APP_CONFIG.ENVIRONMENT !== 'production' && useSettingsStore.getState().demoFallbackEnabled;
+        const allowDemo = isDemoFallbackAllowed();
 
         if (allowDemo) {
           const mockSuggestions: SearchResult[] = MOCK_TRANSIT_ENV.stops
@@ -141,9 +139,8 @@ export const useSearchStore = create<SearchState>((set, get) => ({
       const response = await apiClient.get('/search/popular');
       const items: SearchResult[] = response.data.data || [];
       set({ popularDestinations: items, isDemoFallback: false });
-    } catch {
-      const allowDemo =
-        APP_CONFIG.ENVIRONMENT !== 'production' && useSettingsStore.getState().demoFallbackEnabled;
+    } catch (error: any) {
+      const allowDemo = isDemoFallbackAllowed();
       if (allowDemo) {
         set({
           popularDestinations: MOCK_TRANSIT_ENV.stops.slice(0, 6).map((s) => ({
@@ -157,16 +154,22 @@ export const useSearchStore = create<SearchState>((set, get) => ({
           isDemoFallback: true,
         });
       } else {
-        set({ popularDestinations: [], isDemoFallback: false });
+        set({
+          popularDestinations: [],
+          isDemoFallback: false,
+          errorMessage:
+            error?.response?.data?.message ||
+            'Unable to load destinations from the Rydr server. Please check your connection.',
+        });
       }
     }
   },
 
   fetchHistory: async () => {
-    const { user } = useAuthStore.getState();
+    const { user, token } = useAuthStore.getState();
     if (!user) return;
 
-    if (user.is_guest) {
+    if (user.is_guest || !token) {
       const localStr = await SecureStore.getItemAsync('local_search_history');
       set({ recentSearches: localStr ? JSON.parse(localStr) : [] });
     } else {
@@ -181,13 +184,13 @@ export const useSearchStore = create<SearchState>((set, get) => ({
   },
 
   saveToHistory: async (result: SearchResult, source: string) => {
-    const { user } = useAuthStore.getState();
+    const { user, token } = useAuthStore.getState();
     const { query, recentSearches } = get();
     const newRecent = [result, ...recentSearches.filter((r) => r.id !== result.id)].slice(0, 8);
     set({ recentSearches: newRecent });
     await SecureStore.setItemAsync('local_search_history', JSON.stringify(newRecent));
 
-    if (user && !user.is_guest) {
+    if (user && !user.is_guest && token) {
       try {
         await apiClient.post('/search/history', {
           query_text: query || result.name,

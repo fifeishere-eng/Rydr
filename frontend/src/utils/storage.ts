@@ -29,14 +29,15 @@ export const SafeStorage = {
     }
   },
   deleteItemAsync: async (key: string): Promise<void> => {
+    delete inMemoryStore[key];
     try {
       if (Platform.OS === 'web') {
         localStorage.removeItem(key);
         return;
       }
       await SecureStore.deleteItemAsync(key);
-    } catch (e) {
-      delete inMemoryStore[key];
+    } catch {
+      // inMemoryStore[key] already cleared above
     }
-  }
+  },
 };

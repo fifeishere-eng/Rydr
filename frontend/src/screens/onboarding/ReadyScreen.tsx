@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, SafeAreaView, ActivityIndicator } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, SafeAreaView, ActivityIndicator, Alert } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { useOnboardingStore } from '../../store/useOnboardingStore';
 import { useAppTheme } from '../../components/ThemeProvider';
@@ -9,6 +9,19 @@ export const ReadyScreen = () => {
   const navigation = useNavigation<any>();
   const { completeOnboarding, isLoading } = useOnboardingStore();
   const { theme } = useAppTheme();
+
+  const handleCompleteOnboarding = async () => {
+    try {
+      await completeOnboarding();
+    } catch (e: any) {
+      Alert.alert(
+        'Sync Failed',
+        e?.response?.data?.message ||
+          e?.message ||
+          'Unable to save onboarding status to the Rydr server. Please check your connection and try again.'
+      );
+    }
+  };
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.colors.background }]}>
@@ -23,7 +36,7 @@ export const ReadyScreen = () => {
       <View style={styles.footer}>
         <TouchableOpacity
           style={[styles.button, { backgroundColor: theme.colors.primary }]}
-          onPress={completeOnboarding}
+          onPress={handleCompleteOnboarding}
           disabled={isLoading}
           accessibilityRole="button"
           accessibilityLabel="Start exploring Rydr"

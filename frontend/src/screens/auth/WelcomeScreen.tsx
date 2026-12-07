@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import { View, Text, StyleSheet, TouchableOpacity, SafeAreaView, Animated } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity, SafeAreaView, Animated, Alert } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useAppTheme } from '../../components/ThemeProvider';
@@ -23,8 +23,14 @@ export const WelcomeScreen = () => {
   const handleGuestEntry = async () => {
     try {
       await createGuestSession();
-    } catch (e) {
+    } catch (e: any) {
       console.error('Failed to create guest session', e);
+      Alert.alert(
+        'Connection Error',
+        e?.response?.data?.message ||
+          e?.message ||
+          'Unable to reach the Rydr server to start a guest session. Please check your connection and try again.'
+      );
     }
   };
 

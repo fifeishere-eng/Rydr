@@ -158,7 +158,7 @@ export const SettingsScreen = () => {
                 {APP_CONFIG.API_BASE_URL}
               </Text>
             </View>
-            {APP_CONFIG.ENVIRONMENT !== 'production' && (
+            {!APP_CONFIG.DEMO_FALLBACK_LOCKED_OFF && (
               <View style={styles.switchRow}>
                 <View style={{ flex: 1, paddingRight: 12 }}>
                   <Text style={[styles.rowTitle, { color: theme.colors.text }]}>

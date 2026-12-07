@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "Rydr",
-    "slug": "frontend",
+    "slug": "rydr",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -12,6 +12,7 @@
       "backgroundColor": "#0B1815"
     },
     "ios": {
+      "bundleIdentifier": "com.rydr.app",
       "supportsTablet": true,
       "infoPlist": {
         "NSLocationWhenInUseUsageDescription": "Rydr uses your location to find nearby Lagos transit stops and guide you step by step.",
@@ -19,6 +20,7 @@
       }
     },
     "android": {
+      "package": "com.rydr.app",
       "adaptiveIcon": {
         "backgroundColor": "#0B1815",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -36,6 +38,12 @@
     "web": {
       "favicon": "./assets/favicon.png",
       "name": "Rydr — Lagos Public Transport"
-    }
+    },
+    "extra": {
+      "eas": {
+        "projectId": "184d0268-0b97-4e07-b1e9-598039446b5d"
+      }
+    },
+    "owner": "totheworlds-team"
   }
 }
