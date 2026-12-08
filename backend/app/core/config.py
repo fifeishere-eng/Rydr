@@ -106,6 +106,25 @@ class Settings(BaseSettings):
 
     # External Provider Configuration (optional, disabled until credentials supplied)
     GOOGLE_MAPS_API_KEY: Optional[str] = None
+    # Primary pedestrian walking routing & one-time offline/admin road-geometry enrichment
+    # Uses official HeiGIT host (https://api.heigit.org/openrouteservice; bare https://api.heigit.org also accepted)
+    OPENROUTESERVICE_API_KEY: Optional[str] = None
+    OPENROUTESERVICE_BASE_URL: str = "https://api.heigit.org/openrouteservice"
+    # OpenRouteService Standard plan guardrails (Standard quota: 40 req/min, 2,000 req/day)
+    ORS_TIMEOUT_SECONDS: float = 8.0
+    ORS_MAX_REQUESTS_PER_MINUTE: int = 35
+    ORS_MAX_REQUESTS_PER_DAY: int = 1900
+    ORS_MAX_WALKING_DISTANCE_METERS: int = 25000
+    ORS_RATE_LIMIT_COOLDOWN_SECONDS: int = 60
+
+    # In-app Pedestrian Walking Directions Provider
+    # "auto": OpenRouteService (HeiGIT) primary when OPENROUTESERVICE_API_KEY is set, with
+    # automatic fallback to FOSSGIS OSRM Foot (strict 1 req/s rate-limited + TTL-cached).
+    # Set "ors" for ORS-only, "osrm" for OSRM-only, or "disabled" to turn off remote walking paths.
+    WALKING_ROUTING_PROVIDER: str = "auto"  # auto | ors | osrm | disabled
+    OSRM_FOOT_BASE_URL: str = "https://routing.openstreetmap.de/routed-foot"
+    WALKING_ROUTING_CACHE_TTL_SECONDS: int = 600
+    GEOCODING_USER_AGENT: str = "Rydr-Lagos-Transit/1.0 (+https://rydr.ng)"
 
     model_config = SettingsConfigDict(
         env_file=(str(_BACKEND_DIR / ".env"), ".env"),

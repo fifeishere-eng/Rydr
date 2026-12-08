@@ -112,3 +112,30 @@ class RouteGenerationResponse(BaseModel):
     journeys: List[JourneyObject]
     data_source: str = "live_graph"
     graph_snapshot_version: Optional[str] = None
+
+
+class WalkingStep(BaseModel):
+    instruction: str
+    distance_meters: int
+    duration_seconds: int
+    lat: Optional[float] = None
+    lng: Optional[float] = None
+    street_name: Optional[str] = None
+    maneuver_type: Optional[str] = None
+
+
+class WalkingPathResponse(BaseModel):
+    available: bool
+    provider: Optional[str] = None
+    provider_label: Optional[str] = None
+    fallback_used: bool = False
+    cached: bool = False
+    geometry_source: str = "unavailable"  # osm_road_approx | unavailable
+    distance_meters: Optional[int] = None
+    duration_minutes: Optional[int] = None
+    polyline: Optional[str] = None
+    coordinates: List[List[float]] = Field(default_factory=list)
+    steps: List[WalkingStep] = Field(default_factory=list)
+    attribution: Optional[str] = None
+    primary_provider_notice: Optional[str] = None
+    unavailable_reason: Optional[str] = None
