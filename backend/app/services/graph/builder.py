@@ -8,6 +8,10 @@ from app.models.transit import BusStop, Edge, Route, TransportOperator
 from app.models.graph import GraphSnapshot
 from app.core.config import settings
 from app.services.location_service import extract_coords, haversine_meters
+from app.services.routing.geometry import (
+    GEOMETRY_SOURCE_CORRIDOR_DIRECT,
+    normalize_geometry_source,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +74,8 @@ class TransitGraphBuilder:
             calendar_id = route.calendar_id if route and route.calendar_id else "daily"
 
             # GraphML requires non-None scalar attributes
+            edge_polyline = (edge.geometry_polyline or "").strip()
+            edge_geom_source = normalize_geometry_source(edge.geometry_source, has_polyline=bool(edge_polyline))
             G.add_edge(
                 edge.origin_stop_id,
                 edge.dest_stop_id,
@@ -89,6 +95,8 @@ class TransitGraphBuilder:
                 operating_hours_end=operating_hours_end,
                 frequency_minutes=frequency_minutes,
                 calendar_id=calendar_id,
+                geometry_polyline=edge_polyline,
+                geometry_source=edge_geom_source,
             )
             valid_edges.append((edge, route))
 
@@ -96,7 +104,12 @@ class TransitGraphBuilder:
         topology_data = (
             "-".join(sorted(str(s.id) for s in stops if s.id in G))
             + "|"
-            + "-".join(sorted(str(e.id) for e, _ in valid_edges))
+            + "-".join(
+                sorted(
+                    f"{e.id}:{e.geometry_source or GEOMETRY_SOURCE_CORRIDOR_DIRECT}:{len(e.geometry_polyline or '')}"
+                    for e, _ in valid_edges
+                )
+            )
         )
         topology_version = f"topo_{hashlib.md5(topology_data.encode('utf-8')).hexdigest()[:10]}"
 
@@ -111,11 +124,18 @@ class TransitGraphBuilder:
         checksum = hashlib.md5((topology_version + temporal_version).encode("utf-8")).hexdigest()
 
         # 4. Graph statistics
+        edges_with_road_geometry = sum(
+            1
+            for _, _, d in G.edges(data=True)
+            if (d.get("geometry_polyline") or "").strip()
+            and d.get("geometry_source") != GEOMETRY_SOURCE_CORRIDOR_DIRECT
+        )
         stats = {
             "nodes": G.number_of_nodes(),
             "edges": G.number_of_edges(),
             "node_count": G.number_of_nodes(),
             "edge_count": G.number_of_edges(),
+            "edges_with_road_geometry": edges_with_road_geometry,
             "routes": len({e.route_id for e, _ in valid_edges if e.route_id}),
             "connected_components": nx.number_weakly_connected_components(G) if G.number_of_nodes() > 0 else 0,
             "density": round(nx.density(G), 6) if G.number_of_nodes() > 1 else 0.0,

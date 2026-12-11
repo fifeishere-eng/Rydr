@@ -11,38 +11,71 @@ firebase_admin = None
 firebase_auth = None
 FIREBASE_AVAILABLE = False
 
-try:
-    import firebase_admin as _firebase_admin
-    from firebase_admin import auth as _firebase_auth, credentials as _firebase_credentials
 
-    firebase_admin = _firebase_admin
-    firebase_auth = _firebase_auth
+def initialize_firebase_admin() -> bool:
+    """
+    Initialize Firebase Admin SDK once using either:
+    - `FIREBASE_SERVICE_ACCOUNT` (inline JSON or file path), or
+    - `GOOGLE_APPLICATION_CREDENTIALS` (file path / ADC).
+    """
+    global firebase_admin, firebase_auth, FIREBASE_AVAILABLE
 
-    if firebase_admin._apps:
-        FIREBASE_AVAILABLE = True
-    else:
+    try:
+        import firebase_admin as _firebase_admin
+        from firebase_admin import auth as _firebase_auth, credentials as _firebase_credentials
+
+        firebase_admin = _firebase_admin
+        firebase_auth = _firebase_auth
+
+        if firebase_admin._apps:
+            FIREBASE_AVAILABLE = True
+            return True
+
         sa_value = (settings.FIREBASE_SERVICE_ACCOUNT or "").strip()
         adc_path = (os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
+        project_id = (settings.FIREBASE_PROJECT_ID or "").strip()
+        app_options = {"projectId": project_id} if project_id else None
 
         if sa_value:
             if sa_value.startswith("{"):
-                cred = _firebase_credentials.Certificate(json.loads(sa_value))
+                cred_data = json.loads(sa_value)
+                cred = _firebase_credentials.Certificate(cred_data)
+                if not project_id and cred_data.get("project_id"):
+                    app_options = {"projectId": str(cred_data["project_id"]).strip()}
             elif os.path.isfile(sa_value):
                 cred = _firebase_credentials.Certificate(sa_value)
             else:
                 raise FileNotFoundError("Configured FIREBASE_SERVICE_ACCOUNT path does not exist")
-            firebase_admin.initialize_app(cred)
+            firebase_admin.initialize_app(cred, options=app_options)
             FIREBASE_AVAILABLE = True
-        elif adc_path and os.path.isfile(adc_path):
-            firebase_admin.initialize_app()
+            return True
+
+        if adc_path and os.path.isfile(adc_path):
+            firebase_admin.initialize_app(options=app_options)
             FIREBASE_AVAILABLE = True
-        else:
-            FIREBASE_AVAILABLE = False
-except Exception as exc:
-    logger.warning("Firebase Admin initialization skipped or failed (%s)", exc.__class__.__name__)
-    FIREBASE_AVAILABLE = False
+            return True
+
+        FIREBASE_AVAILABLE = False
+        return False
+    except Exception as exc:
+        logger.warning("Firebase Admin initialization skipped or failed (%s)", exc.__class__.__name__)
+        FIREBASE_AVAILABLE = False
+        return False
+
+
+initialize_firebase_admin()
 
 security = HTTPBearer(auto_error=False)
+
+
+def _auth_exception_detail(exc: Exception) -> str:
+    cls_name = exc.__class__.__name__.lower()
+    message = str(exc).lower()
+    if "expired" in cls_name or "expired" in message:
+        return "Authentication token has expired"
+    if "revoked" in cls_name or "revoked" in message:
+        return "Authentication token has been revoked"
+    return "Invalid authentication credentials"
 
 
 def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
@@ -79,11 +112,31 @@ def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
 
     try:
         decoded_token = firebase_auth.verify_id_token(token)
-        return decoded_token
-    except Exception:
+        if not isinstance(decoded_token, dict):
+            raise ValueError("Decoded token payload is not a mapping")
+
+        uid = (
+            decoded_token.get("uid")
+            or decoded_token.get("user_id")
+            or decoded_token.get("sub")
+        )
+        if not uid or not str(uid).strip():
+            raise ValueError("Decoded token missing subject UID")
+
+        configured_project = (settings.FIREBASE_PROJECT_ID or "").strip()
+        token_aud = decoded_token.get("aud")
+        if configured_project and token_aud and str(token_aud).strip() != configured_project:
+            raise ValueError("Token audience does not match configured Firebase project")
+
+        normalized = dict(decoded_token)
+        normalized["uid"] = str(uid).strip()
+        return normalized
+    except HTTPException:
+        raise
+    except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication credentials",
+            detail=_auth_exception_detail(exc),
             headers={"WWW-Authenticate": "Bearer"},
         )
 

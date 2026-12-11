@@ -9,6 +9,13 @@ class RoutingPreferences(BaseModel):
     max_transfers: Optional[int] = Field(default=None, ge=0, le=10)
 
 
+class LegStop(BaseModel):
+    id: Optional[str] = None
+    name: str
+    lat: float
+    lng: float
+
+
 class JourneyLeg(BaseModel):
     mode: str  # 'walk', 'danfo', 'brt', 'keke', 'bus', 'ferry'
     start_name: str
@@ -23,6 +30,8 @@ class JourneyLeg(BaseModel):
     distance_meters: int
     polyline: Optional[str] = None
     coordinates: List[List[float]] = Field(default_factory=list)  # [[lat, lng], ...]
+    stops: List[LegStop] = Field(default_factory=list)
+    geometry_source: str = "corridor_direct"  # corridor_direct, osm_road_approx, verified_transit_path, mixed
     route_id: Optional[str] = None
     route_name: Optional[str] = None
     operator: Optional[str] = None
@@ -89,8 +98,10 @@ class RouteGenerationRequest(BaseModel):
     origin_lat: float = Field(..., ge=-90.0, le=90.0)
     origin_lng: float = Field(..., ge=-180.0, le=180.0)
     origin_type: str = "Custom"
+    origin_name: Optional[str] = None
     origin_bus_stop_id: Optional[str] = None
     destination_id: Optional[str] = None
+    destination_name: Optional[str] = None
     destination_lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
     destination_lng: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
     departure_time: Optional[str] = None  # ISO format, defaults to "Leave Now"
@@ -101,6 +112,7 @@ class RerouteRequest(BaseModel):
     current_lat: float = Field(..., ge=-90.0, le=90.0)
     current_lng: float = Field(..., ge=-180.0, le=180.0)
     destination_id: Optional[str] = None
+    destination_name: Optional[str] = None
     destination_lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
     destination_lng: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
     previous_journey_id: str = Field(..., min_length=1)
@@ -112,6 +124,10 @@ class RouteGenerationResponse(BaseModel):
     journeys: List[JourneyObject]
     data_source: str = "live_graph"
     graph_snapshot_version: Optional[str] = None
+    empty_reason: Optional[str] = None  # no_scheduled_service | no_nearby_transit_stop | no_connecting_route | graph_unavailable
+    service_window_hint: Optional[str] = None
+    next_service_departure_time: Optional[str] = None
+    coverage_detail: Optional[Dict[str, Any]] = None
 
 
 class WalkingStep(BaseModel):

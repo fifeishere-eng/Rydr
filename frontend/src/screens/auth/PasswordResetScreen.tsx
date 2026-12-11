@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { View, Text, TextInput, StyleSheet, TouchableOpacity, SafeAreaView, ActivityIndicator } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
+import { useAuthStore } from '../../store/useAuthStore';
 import { useAppTheme } from '../../components/ThemeProvider';
 
 export const PasswordResetScreen = () => {
@@ -8,6 +9,7 @@ export const PasswordResetScreen = () => {
   const [statusMsg, setStatusMsg] = useState('');
   const [isError, setIsError] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const { sendPasswordReset } = useAuthStore();
   const navigation = useNavigation<any>();
   const { theme } = useAppTheme();
 
@@ -16,13 +18,19 @@ export const PasswordResetScreen = () => {
     setStatusMsg('');
     setIsError(false);
     try {
-      if (!email.trim() || !email.includes('@')) {
+      const normalizedEmail = email.trim();
+      if (!normalizedEmail || !normalizedEmail.includes('@')) {
         setIsError(true);
         setStatusMsg('Please enter a valid email address.');
         return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 600));
-      setStatusMsg('If a Rydr account exists for this email, reset instructions will be sent once Firebase Auth is configured.');
+      await sendPasswordReset(normalizedEmail);
+      setStatusMsg(
+        `If a Rydr account exists for ${normalizedEmail}, password reset instructions have been sent to your inbox.`
+      );
+    } catch (e: any) {
+      setIsError(true);
+      setStatusMsg(e?.message || 'Unable to send password reset email right now.');
     } finally {
       setIsLoading(false);
     }

@@ -75,6 +75,7 @@ def test_anonymous_public_transit_endpoints_succeed_without_auth_header(db_sessi
                     "origin_lng": 3.3488,
                     "origin_bus_stop_id": "lag-oshodi",
                     "destination_id": "lag-cms",
+                    "departure_time": "2026-12-07T10:00:00+01:00",
                 },
             )
             assert gen_resp.status_code == 200
@@ -89,6 +90,7 @@ def test_anonymous_public_transit_endpoints_succeed_without_auth_header(db_sessi
                     "current_lng": 3.3711,
                     "destination_id": "lag-cms",
                     "previous_journey_id": journeys[0]["id"],
+                    "departure_time": "2026-12-07T10:20:00+01:00",
                 },
             )
             assert reroute_resp.status_code == 200

@@ -3,6 +3,7 @@ import { View, Text, StyleSheet, Pressable } from 'react-native';
 import { RouteCardViewModel } from '../../viewmodels/RouteCardViewModel';
 import { useAppTheme } from '../ThemeProvider';
 import { MODE_COLORS } from '../../constants/theme';
+import { getLegGeometrySource, getTransferNumberForLeg } from '../map/mapTypes';
 
 interface RouteCardProps {
   viewModel: RouteCardViewModel;
@@ -159,6 +160,8 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
             const m = MODE_COLORS[leg.mode.toLowerCase()] || MODE_COLORS.bus;
             const isWalk = leg.mode.toLowerCase() === 'walk';
             const isTransfer = idx > 0 && !isWalk;
+            const transferNumber = getTransferNumberForLeg(viewModel.legs, idx);
+            const geomSource = getLegGeometrySource(leg);
 
             return (
               <View key={idx}>
@@ -166,13 +169,23 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
                   <View style={styles.nodeCol}>
                     <View
                       style={[
-                        styles.nodeCircle,
+                        styles.nodeBadge,
                         {
-                          borderColor: m.bg,
-                          backgroundColor: theme.colors.surface,
+                          borderColor: idx === 0 ? theme.colors.primary : m.bg,
+                          backgroundColor:
+                            idx === 0 ? theme.colors.primary : theme.colors.surface,
                         },
                       ]}
-                    />
+                    >
+                      <Text
+                        style={[
+                          styles.nodeBadgeText,
+                          { color: idx === 0 ? '#FFFFFF' : theme.colors.text },
+                        ]}
+                      >
+                        {String(idx + 1)}
+                      </Text>
+                    </View>
                     <View
                       style={[
                         styles.nodeLine,
@@ -185,7 +198,7 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
 
                   <View style={styles.stepBody}>
                     <View style={styles.stepHeaderRow}>
-                      <Text style={[styles.stopName, { color: theme.colors.text }]} numberOfLines={1}>
+                      <Text style={[styles.stopName, { color: theme.colors.text }]}>
                         {leg.start_name}
                       </Text>
                       <Text style={[styles.stepTime, { color: theme.colors.textMuted }]}>
@@ -201,8 +214,8 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
                     >
                       <Text style={[styles.actionTitle, { color: theme.colors.text }]}>
                         {isWalk
-                          ? `Walk ${leg.duration_minutes} min (${leg.distance_meters}m)`
-                          : `${isTransfer ? 'Transfer & board' : 'Board'} ${m.label}${leg.route_name ? ` · ${leg.route_name}` : ''}`}
+                          ? `${transferNumber ? `Transfer ${transferNumber} · ` : ''}Walk ${leg.duration_minutes} min (${leg.distance_meters}m)`
+                          : `${isTransfer ? `Transfer ${transferNumber} · Board` : 'Board'} ${m.label}${leg.route_name ? ` · ${leg.route_name}` : ''}`}
                       </Text>
                       <Text style={[styles.actionDetail, { color: theme.colors.textSecondary }]}>
                         {isWalk
@@ -211,11 +224,24 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
                               leg.fare_estimate > 0 ? ` · Est. ₦${Math.round(leg.fare_estimate)}` : ''
                             }`}
                       </Text>
-                      {leg.operator ? (
-                        <Text style={[styles.operatorText, { color: theme.colors.textMuted }]}>
-                          Operator: {leg.operator}
-                        </Text>
-                      ) : null}
+                      <View style={styles.legMetaRow}>
+                        {leg.operator ? (
+                          <Text style={[styles.operatorText, { color: theme.colors.textMuted }]}>
+                            Operator: {leg.operator}
+                          </Text>
+                        ) : null}
+                        {!isWalk && (
+                          <Text style={[styles.geomBadgeText, { color: theme.colors.textMuted }]}>
+                            {geomSource === 'verified_transit_path'
+                              ? 'Verified transit route'
+                              : geomSource === 'osm_road_approx'
+                                ? 'Approx. road path'
+                                : geomSource === 'mixed'
+                                  ? 'Partial road approx.'
+                                  : 'Stop order only (approx.)'}
+                          </Text>
+                        )}
+                      </View>
                     </View>
                   </View>
                 </View>
@@ -225,13 +251,17 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
                     <View style={styles.nodeCol}>
                       <View
                         style={[
-                          styles.nodeCircle,
+                          styles.nodeBadge,
                           {
-                            borderColor: theme.colors.primary,
-                            backgroundColor: theme.colors.primary,
+                            borderColor: theme.colors.error,
+                            backgroundColor: theme.colors.error,
                           },
                         ]}
-                      />
+                      >
+                        <Text style={[styles.nodeBadgeText, { color: '#FFFFFF' }]}>
+                          {String(viewModel.legs.length + 1)}
+                        </Text>
+                      </View>
                     </View>
                     <View style={styles.destBody}>
                       <Text style={[styles.stopName, { color: theme.colors.text }]}>
@@ -291,18 +321,29 @@ const styles = StyleSheet.create({
   expandedTitle: { fontSize: 14, fontWeight: '800', marginBottom: 4 },
   explanation: { fontSize: 12, lineHeight: 18, marginBottom: 14 },
   stepRow: { flexDirection: 'row' },
-  nodeCol: { width: 22, alignItems: 'center', marginRight: 10 },
-  nodeCircle: { width: 12, height: 12, borderRadius: 6, borderWidth: 3, zIndex: 2 },
+  nodeCol: { width: 24, alignItems: 'center', marginRight: 10 },
+  nodeBadge: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 2.5,
+    justifyContent: 'center',
+    alignItems: 'center',
+    zIndex: 2,
+  },
+  nodeBadgeText: { fontSize: 10, fontWeight: '800' },
   nodeLine: { width: 3, flex: 1, marginVertical: -2, borderRadius: 2 },
   stepBody: { flex: 1, paddingBottom: 14 },
   destBody: { flex: 1, paddingBottom: 4 },
-  stepHeaderRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: -3, marginBottom: 6 },
-  stopName: { fontSize: 14, fontWeight: '700', flex: 1, paddingRight: 8 },
+  stepHeaderRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', marginTop: -2, marginBottom: 6 },
+  stopName: { fontSize: 14, fontWeight: '700', flex: 1, paddingRight: 8, flexWrap: 'wrap' },
   stepTime: { fontSize: 12, fontWeight: '600' },
   actionBox: { padding: 10, borderRadius: 10, borderLeftWidth: 3, gap: 3 },
   actionTitle: { fontSize: 13, fontWeight: '700' },
   actionDetail: { fontSize: 12, lineHeight: 17 },
-  operatorText: { fontSize: 11, fontWeight: '500', marginTop: 2 },
+  legMetaRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', gap: 6, marginTop: 2 },
+  operatorText: { fontSize: 11, fontWeight: '500' },
+  geomBadgeText: { fontSize: 10, fontWeight: '700' },
   destCaption: { fontSize: 12, fontWeight: '700', marginTop: 2 },
   expiredText: { fontSize: 12, fontWeight: '600', marginTop: 10, textAlign: 'center' },
 });

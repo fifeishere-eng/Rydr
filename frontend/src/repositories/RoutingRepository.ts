@@ -2,6 +2,11 @@ import { apiClient } from '../api/client';
 import { JourneyObject, RoutingPreferences, RouteGenerationResult } from '../types/routing';
 import { isDemoFallbackAllowed } from '../store/useSettingsStore';
 import { MOCK_TRANSIT_ENV } from '../utils/mock-data';
+import {
+  classifyEmptyRouteResponse,
+  classifyRoutingRequestError,
+  formatLagosIsoTimestamp,
+} from '../utils/departureTime';
 
 export interface RouteQueryParams {
   originLat: number;
@@ -14,6 +19,7 @@ export interface RouteQueryParams {
   destName?: string;
   prefs?: RoutingPreferences;
   departureTime?: string;
+  signal?: AbortSignal;
 }
 
 export interface RerouteQueryParams {
@@ -44,17 +50,26 @@ export class RoutingRepository {
       max_transfers: null,
     };
 
+    const requestedDepartureIso = departureTime || formatLagosIsoTimestamp(new Date());
+
     try {
-      const response = await apiClient.post('/routing/generate', {
-        origin_lat: originLat,
-        origin_lng: originLng,
-        origin_bus_stop_id: extra?.originStopId || null,
-        destination_id: destStopId || null,
-        destination_lat: extra?.destLat ?? null,
-        destination_lng: extra?.destLng ?? null,
-        departure_time: departureTime || new Date().toISOString(),
-        preferences,
-      });
+      const response = await apiClient.post(
+        '/routing/generate',
+        {
+          origin_lat: originLat,
+          origin_lng: originLng,
+          origin_type: extra?.originStopId ? 'Bus Stop' : 'Custom',
+          origin_name: extra?.originName || null,
+          origin_bus_stop_id: extra?.originStopId || null,
+          destination_id: destStopId || null,
+          destination_name: extra?.destName || null,
+          destination_lat: extra?.destLat ?? null,
+          destination_lng: extra?.destLng ?? null,
+          departure_time: requestedDepartureIso,
+          preferences,
+        },
+        extra?.signal ? { signal: extra.signal } : undefined
+      );
 
       const envelope = response.data;
       const payload = envelope?.data || envelope;
@@ -64,11 +79,22 @@ export class RoutingRepository {
       }));
 
       if (journeys.length === 0) {
+        const classified = classifyEmptyRouteResponse({
+          dataSource: payload?.data_source,
+          emptyReason: payload?.empty_reason,
+          serviceWindowHint: payload?.service_window_hint,
+          serverMessage: envelope?.message,
+          departureIso: requestedDepartureIso,
+        });
         return {
           journeys: [],
           dataSource: payload?.data_source === 'unavailable' ? 'unavailable' : 'live_graph',
           graphSnapshotVersion: payload?.graph_snapshot_version || null,
-          errorMessage: envelope?.message || 'No routes found for this origin and destination.',
+          errorMessage: classified.message,
+          failureReason: classified.failureReason,
+          serviceWindowHint: classified.serviceWindowHint,
+          nextServiceDepartureTime: payload?.next_service_departure_time || null,
+          coverageDetail: payload?.coverage_detail || null,
         };
       }
 
@@ -78,15 +104,24 @@ export class RoutingRepository {
         graphSnapshotVersion: payload?.graph_snapshot_version || journeys[0].graph_snapshot_version,
       };
     } catch (error: any) {
+      const classified = classifyRoutingRequestError(error);
+      if (classified.failureReason === 'canceled') {
+        return {
+          journeys: [],
+          dataSource: 'live_graph',
+          failureReason: 'canceled',
+        };
+      }
+
       const allowDemo = isDemoFallbackAllowed();
 
       if (!allowDemo) {
         return {
           journeys: [],
           dataSource: 'unavailable',
-          errorMessage:
-            error?.response?.data?.message ||
-            'Unable to reach the Rydr routing service. Please check your connection and try again.',
+          errorMessage: classified.message,
+          failureReason: classified.failureReason,
+          httpStatus: classified.httpStatus,
         };
       }
 
@@ -94,7 +129,7 @@ export class RoutingRepository {
         originLat,
         originLng,
         destStopId,
-        departureTime,
+        requestedDepartureIso,
         extra?.originName,
         extra?.destName,
         extra?.destLat,
@@ -122,6 +157,7 @@ export class RoutingRepository {
         current_lat: params.currentLat,
         current_lng: params.currentLng,
         destination_id: params.destStopId || null,
+        destination_name: params.destName || null,
         destination_lat: params.destLat ?? null,
         destination_lng: params.destLng ?? null,
         previous_journey_id: params.previousJourneyId,

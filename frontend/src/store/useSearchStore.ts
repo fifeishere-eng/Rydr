@@ -5,6 +5,46 @@ import { useAuthStore } from './useAuthStore';
 import { isDemoFallbackAllowed } from './useSettingsStore';
 import { Analytics } from '../utils/analytics';
 import { MOCK_TRANSIT_ENV } from '../utils/mock-data';
+import {
+  isLikelyNetworkOfflineError,
+  normalizeSearchResult,
+  ResolveAddressOutcome,
+  resolveTypedAddressQuery,
+} from '../utils/locationSearch';
+
+export type LocationCategory =
+  | 'entrance'
+  | 'address'
+  | 'street'
+  | 'neighbourhood'
+  | 'landmark'
+  | 'place'
+  | 'bus_stop'
+  | 'bus_terminal'
+  | 'saved'
+  | 'manual_pin';
+
+export type LocationPrecision =
+  | 'entrance'
+  | 'building'
+  | 'street'
+  | 'neighbourhood'
+  | 'area_centroid'
+  | 'bus_stop'
+  | 'manual_pin';
+
+export type LocationConfidence = 'high' | 'medium' | 'low';
+
+export interface AddressComponents {
+  housenumber?: string | null;
+  street?: string | null;
+  neighbourhood?: string | null;
+  district?: string | null;
+  city?: string | null;
+  lga?: string | null;
+  state?: string | null;
+  country?: string | null;
+}
 
 export interface SearchResult {
   id: string;
@@ -13,194 +53,497 @@ export interface SearchResult {
   latitude: number;
   longitude: number;
   relevance_score?: number;
+  subtitle?: string | null;
+  category?: LocationCategory | string;
+  category_label?: string | null;
+  precision?: LocationPrecision | string;
+  precision_note?: string | null;
+  is_exact?: boolean;
+  confidence?: LocationConfidence | string;
+  needs_pin_confirmation?: boolean;
+  spelling_corrected?: boolean;
+  provider?: string | null;
+  provider_id?: string | null;
+  attribution?: string | null;
+  address_components?: AddressComponents | null;
+  is_transit_stop?: boolean;
+  bus_stop_id?: string | null;
   isDemoData?: boolean;
+}
+
+export type SearchProviderStatus =
+  | 'idle'
+  | 'ok'
+  | 'local_only'
+  | 'unavailable'
+  | 'rate_limited'
+  | 'disabled'
+  | 'offline';
+
+interface CachedSearchEntry {
+  suggestions: SearchResult[];
+  savedLocations: SearchResult[];
+  providerStatus: SearchProviderStatus;
+  providerMessage: string | null;
+  resolutionNote: string | null;
+  matchedQuery: string | null;
+  housenumberMatched: boolean | null;
+  spellingCorrected: boolean | null;
+  attribution: string | null;
+  cachedAt: number;
 }
 
 interface SearchState {
   query: string;
   isSearching: boolean;
+  hasCompletedQuery: boolean;
   suggestions: SearchResult[];
   savedLocations: SearchResult[];
   recentSearches: SearchResult[];
   popularDestinations: SearchResult[];
   isDemoFallback: boolean;
+  isOffline: boolean;
+  providerStatus: SearchProviderStatus;
+  providerMessage: string | null;
+  resolutionNote: string | null;
+  matchedQuery: string | null;
+  housenumberMatched: boolean | null;
+  spellingCorrected: boolean | null;
+  attribution: string | null;
   errorMessage: string | null;
 
-  setQuery: (query: string) => void;
+  setQuery: (query: string, biasCoords?: { latitude: number; longitude: number } | null) => void;
+  retrySearch: (biasCoords?: { latitude: number; longitude: number } | null) => void;
+  resolveAddressNow: (
+    rawQuery: string,
+    biasCoords?: { latitude: number; longitude: number } | null
+  ) => Promise<ResolveAddressOutcome>;
   clearSearch: () => void;
   fetchPopularDestinations: () => Promise<void>;
   fetchHistory: () => Promise<void>;
   saveToHistory: (result: SearchResult, source: string) => Promise<void>;
+  clearHistory: () => Promise<void>;
 }
+
+const CACHE_TTL_MS = 5 * 60 * 1000;
+const DEBOUNCE_MS = 320;
 
 let searchTimeout: ReturnType<typeof setTimeout> | null = null;
 let abortController: AbortController | null = null;
-const searchCache: Record<string, SearchResult[]> = {};
+let requestSequence = 0;
+const searchCache: Record<string, CachedSearchEntry> = {};
 
-export const useSearchStore = create<SearchState>((set, get) => ({
-  query: '',
-  isSearching: false,
-  suggestions: [],
-  savedLocations: [],
-  recentSearches: [],
-  popularDestinations: [],
-  isDemoFallback: false,
-  errorMessage: null,
+function buildCacheKey(
+  normalizedQuery: string,
+  biasCoords?: { latitude: number; longitude: number } | null
+): string {
+  const biasPart = biasCoords
+    ? `${biasCoords.latitude.toFixed(2)},${biasCoords.longitude.toFixed(2)}`
+    : 'lagos';
+  return `${normalizedQuery}|${biasPart}`;
+}
 
-  setQuery: (newQuery: string) => {
-    set({ query: newQuery, errorMessage: null });
+export function clearSearchMemoryCache(): void {
+  for (const key of Object.keys(searchCache)) {
+    delete searchCache[key];
+  }
+}
 
-    if (newQuery.trim() === '') {
-      set({ suggestions: [], isSearching: false });
-      if (abortController) {
-        abortController.abort();
-      }
+export const useSearchStore = create<SearchState>((set, get) => {
+  const executeSearch = async (
+    rawQuery: string,
+    biasCoords?: { latitude: number; longitude: number } | null,
+    bypassCache: boolean = false
+  ) => {
+    const normalizedQuery = rawQuery.toLowerCase().trim().replace(/\s+/g, ' ');
+    if (!normalizedQuery) {
+      set({
+        suggestions: [],
+        isSearching: false,
+        hasCompletedQuery: false,
+        providerStatus: 'idle',
+        providerMessage: null,
+        resolutionNote: null,
+        matchedQuery: null,
+        housenumberMatched: null,
+        spellingCorrected: null,
+        attribution: null,
+        errorMessage: null,
+        isOffline: false,
+      });
       return;
     }
 
-    set({ isSearching: true });
-
-    if (searchTimeout) {
-      clearTimeout(searchTimeout);
+    const cacheKey = buildCacheKey(normalizedQuery, biasCoords);
+    const cached = !bypassCache ? searchCache[cacheKey] : undefined;
+    if (cached && Date.now() - cached.cachedAt < CACHE_TTL_MS) {
+      set({
+        suggestions: cached.suggestions,
+        savedLocations: cached.savedLocations,
+        isSearching: false,
+        hasCompletedQuery: true,
+        isDemoFallback: false,
+        isOffline: false,
+        providerStatus: cached.providerStatus,
+        providerMessage: cached.providerMessage,
+        resolutionNote: cached.resolutionNote,
+        matchedQuery: cached.matchedQuery,
+        housenumberMatched: cached.housenumberMatched,
+        spellingCorrected: cached.spellingCorrected,
+        attribution: cached.attribution,
+        errorMessage: null,
+      });
+      Analytics.logEvent('Autocomplete_Displayed', {
+        cached: true,
+        count: cached.suggestions.length,
+      });
+      return;
     }
 
-    searchTimeout = setTimeout(async () => {
-      const normalizedQuery = newQuery.toLowerCase().trim();
-      if (searchCache[normalizedQuery]) {
-        set({ suggestions: searchCache[normalizedQuery], isSearching: false });
-        Analytics.logEvent('Autocomplete_Displayed', { cached: true, count: searchCache[normalizedQuery].length });
+    if (abortController) {
+      abortController.abort();
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    abortController = controller;
+    const seq = ++requestSequence;
+
+    try {
+      // Never log raw residential address text in telemetry
+      Analytics.logEvent('Search_Query_Submitted', {
+        query_length: normalizedQuery.length,
+      });
+
+      const params: Record<string, string | number> = { q: rawQuery.trim() };
+      if (biasCoords) {
+        params.lat = Number(biasCoords.latitude.toFixed(5));
+        params.lng = Number(biasCoords.longitude.toFixed(5));
+      }
+
+      const response = await apiClient.get('/search', {
+        params,
+        signal: controller?.signal,
+      });
+
+      if (seq !== requestSequence) return;
+
+      const data = response.data?.data || {};
+      const suggestions: SearchResult[] = (data.suggestions || []).map(normalizeSearchResult);
+      const savedLocations: SearchResult[] = (data.saved_locations || []).map(normalizeSearchResult);
+      const providerStatus: SearchProviderStatus = (data.provider_status || 'ok') as SearchProviderStatus;
+      const providerMessage: string | null = data.provider_message || null;
+      const resolutionNote: string | null = data.resolution_note || null;
+      const matchedQuery: string | null = data.matched_query || null;
+      const housenumberMatched: boolean | null =
+        typeof data.housenumber_matched === 'boolean' ? data.housenumber_matched : null;
+      const spellingCorrected: boolean | null =
+        typeof data.spelling_corrected === 'boolean' ? data.spelling_corrected : null;
+      const attribution: string | null =
+        data.attribution || suggestions.find((s) => s.attribution)?.attribution || null;
+
+      if (providerStatus === 'ok' || providerStatus === 'local_only') {
+        searchCache[cacheKey] = {
+          suggestions,
+          savedLocations,
+          providerStatus,
+          providerMessage,
+          resolutionNote,
+          matchedQuery,
+          housenumberMatched,
+          spellingCorrected,
+          attribution,
+          cachedAt: Date.now(),
+        };
+      }
+
+      set({
+        suggestions,
+        savedLocations,
+        isSearching: false,
+        hasCompletedQuery: true,
+        isDemoFallback: false,
+        isOffline: false,
+        providerStatus,
+        providerMessage,
+        resolutionNote,
+        matchedQuery,
+        housenumberMatched,
+        spellingCorrected,
+        attribution,
+        errorMessage: null,
+      });
+    } catch (error: any) {
+      if (
+        seq !== requestSequence ||
+        error?.name === 'AbortError' ||
+        error?.name === 'CanceledError' ||
+        error?.code === 'ERR_CANCELED'
+      ) {
         return;
       }
 
-      if (abortController) {
-        abortController.abort();
-      }
-      abortController = new AbortController();
+      const offline = isLikelyNetworkOfflineError(error);
+      const allowDemo = isDemoFallbackAllowed();
 
-      try {
-        Analytics.logEvent('Search_Query_Submitted', { query: normalizedQuery });
-        const response = await apiClient.get(`/search?q=${encodeURIComponent(normalizedQuery)}`, {
-          signal: abortController.signal,
-        });
-
-        const data = response.data.data;
-        const suggestions: SearchResult[] = data.suggestions || [];
-        searchCache[normalizedQuery] = suggestions;
-
-        set({
-          suggestions,
-          savedLocations: data.saved_locations || [],
-          isSearching: false,
-          isDemoFallback: false,
-          errorMessage: null,
-        });
-      } catch (error: any) {
-        if (error.name === 'AbortError' || error.name === 'CanceledError') {
-          return;
-        }
-        const allowDemo = isDemoFallbackAllowed();
-
-        if (allowDemo) {
-          const mockSuggestions: SearchResult[] = MOCK_TRANSIT_ENV.stops
-            .filter(
-              (s) =>
-                s.name.toLowerCase().includes(normalizedQuery) ||
-                s.zone.toLowerCase().includes(normalizedQuery)
-            )
-            .map((s) => ({
+      if (allowDemo && offline) {
+        const mockSuggestions: SearchResult[] = MOCK_TRANSIT_ENV.stops
+          .filter(
+            (s) =>
+              s.name.toLowerCase().includes(normalizedQuery) ||
+              s.zone.toLowerCase().includes(normalizedQuery)
+          )
+          .map((s) =>
+            normalizeSearchResult({
               id: s.id,
               name: s.name,
               type: 'Bus Stop',
+              subtitle: `${s.zone}, Lagos`,
+              category: 'bus_stop',
+              precision: 'bus_stop',
               latitude: s.lat,
               longitude: s.lng,
               relevance_score: 0.9,
+              is_transit_stop: true,
+              bus_stop_id: s.id,
               isDemoData: true,
-            }));
-          set({ suggestions: mockSuggestions, isSearching: false, isDemoFallback: true, errorMessage: null });
-        } else {
-          set({
-            suggestions: [],
-            isSearching: false,
-            isDemoFallback: false,
-            errorMessage: 'Search service unavailable. Please check your internet connection.',
-          });
-        }
-      }
-    }, 280);
-  },
-
-  clearSearch: () => {
-    set({ query: '', suggestions: [], isSearching: false, errorMessage: null });
-    Analytics.logEvent('Search_Cleared');
-  },
-
-  fetchPopularDestinations: async () => {
-    try {
-      const response = await apiClient.get('/search/popular');
-      const items: SearchResult[] = response.data.data || [];
-      set({ popularDestinations: items, isDemoFallback: false });
-    } catch (error: any) {
-      const allowDemo = isDemoFallbackAllowed();
-      if (allowDemo) {
+            })
+          );
         set({
-          popularDestinations: MOCK_TRANSIT_ENV.stops.slice(0, 6).map((s) => ({
-            id: s.id,
-            name: s.name,
-            type: 'Bus Stop',
-            latitude: s.lat,
-            longitude: s.lng,
-            isDemoData: true,
-          })),
+          suggestions: mockSuggestions,
+          isSearching: false,
+          hasCompletedQuery: true,
           isDemoFallback: true,
+          isOffline: true,
+          providerStatus: 'offline',
+          providerMessage: 'Offline · Showing preview Lagos bus stops only.',
+          resolutionNote: null,
+          matchedQuery: null,
+          housenumberMatched: null,
+          spellingCorrected: null,
+          attribution: null,
+          errorMessage: null,
         });
       } else {
         set({
-          popularDestinations: [],
+          suggestions: [],
+          isSearching: false,
+          hasCompletedQuery: true,
           isDemoFallback: false,
-          errorMessage:
-            error?.response?.data?.message ||
-            'Unable to load destinations from the Rydr server. Please check your connection.',
+          isOffline: offline,
+          providerStatus: offline ? 'offline' : 'unavailable',
+          providerMessage: null,
+          resolutionNote: null,
+          matchedQuery: null,
+          housenumberMatched: null,
+          spellingCorrected: null,
+          attribution: null,
+          errorMessage: offline
+            ? 'No internet connection. Connect to search addresses or choose a point on the map.'
+            : 'Address search is temporarily unavailable. Please try again or pick a location on the map.',
         });
       }
     }
-  },
+  };
 
-  fetchHistory: async () => {
-    const { user, token } = useAuthStore.getState();
-    if (!user) return;
+  return {
+    query: '',
+    isSearching: false,
+    hasCompletedQuery: false,
+    suggestions: [],
+    savedLocations: [],
+    recentSearches: [],
+    popularDestinations: [],
+    isDemoFallback: false,
+    isOffline: false,
+    providerStatus: 'idle',
+    providerMessage: null,
+    resolutionNote: null,
+    matchedQuery: null,
+    housenumberMatched: null,
+    spellingCorrected: null,
+    attribution: null,
+    errorMessage: null,
 
-    if (user.is_guest || !token) {
-      const localStr = await SecureStore.getItemAsync('local_search_history');
-      set({ recentSearches: localStr ? JSON.parse(localStr) : [] });
-    } else {
+    setQuery: (newQuery: string, biasCoords = null) => {
+      set({ query: newQuery, errorMessage: null });
+
+      if (searchTimeout) {
+        clearTimeout(searchTimeout);
+        searchTimeout = null;
+      }
+
+      if (newQuery.trim() === '') {
+        requestSequence++;
+        if (abortController) {
+          abortController.abort();
+          abortController = null;
+        }
+        set({
+          suggestions: [],
+          isSearching: false,
+          hasCompletedQuery: false,
+          providerStatus: 'idle',
+          providerMessage: null,
+          resolutionNote: null,
+          matchedQuery: null,
+          housenumberMatched: null,
+          spellingCorrected: null,
+          attribution: null,
+          errorMessage: null,
+          isOffline: false,
+        });
+        return;
+      }
+
+      set({ isSearching: true, hasCompletedQuery: false });
+      searchTimeout = setTimeout(() => {
+        executeSearch(newQuery, biasCoords, false);
+      }, DEBOUNCE_MS);
+    },
+
+    resolveAddressNow: async (rawQuery: string, biasCoords = null) => {
+      return resolveTypedAddressQuery(rawQuery, biasCoords);
+    },
+
+    retrySearch: (biasCoords = null) => {
+      const currentQuery = get().query;
+      if (!currentQuery.trim()) return;
+      if (searchTimeout) {
+        clearTimeout(searchTimeout);
+        searchTimeout = null;
+      }
+      set({ isSearching: true, errorMessage: null });
+      executeSearch(currentQuery, biasCoords, true);
+    },
+
+    clearSearch: () => {
+      requestSequence++;
+      if (searchTimeout) {
+        clearTimeout(searchTimeout);
+        searchTimeout = null;
+      }
+      if (abortController) {
+        abortController.abort();
+        abortController = null;
+      }
+      set({
+        query: '',
+        suggestions: [],
+        isSearching: false,
+        hasCompletedQuery: false,
+        providerStatus: 'idle',
+        providerMessage: null,
+        resolutionNote: null,
+        matchedQuery: null,
+        housenumberMatched: null,
+        spellingCorrected: null,
+        attribution: null,
+        errorMessage: null,
+        isOffline: false,
+      });
+      Analytics.logEvent('Search_Cleared');
+    },
+
+    fetchPopularDestinations: async () => {
       try {
-        const response = await apiClient.get('/search/history');
-        set({ recentSearches: response.data.data || [] });
-      } catch {
+        const response = await apiClient.get('/search/popular');
+        const items: SearchResult[] = (response.data?.data || []).map(normalizeSearchResult);
+        set({ popularDestinations: items, isDemoFallback: false });
+      } catch (error: any) {
+        const allowDemo = isDemoFallbackAllowed();
+        if (allowDemo) {
+          set({
+            popularDestinations: MOCK_TRANSIT_ENV.stops.slice(0, 6).map((s) =>
+              normalizeSearchResult({
+                id: s.id,
+                name: s.name,
+                type: 'Bus Stop',
+                subtitle: `${s.zone}, Lagos`,
+                category: 'bus_stop',
+                precision: 'bus_stop',
+                latitude: s.lat,
+                longitude: s.lng,
+                is_transit_stop: true,
+                bus_stop_id: s.id,
+                isDemoData: true,
+              })
+            ),
+            isDemoFallback: true,
+          });
+        } else {
+          set({
+            popularDestinations: [],
+            isDemoFallback: false,
+          });
+        }
+      }
+    },
+
+    fetchHistory: async () => {
+      const { user, token } = useAuthStore.getState();
+      if (!user) return;
+
+      const loadLocal = async () => {
         const localStr = await SecureStore.getItemAsync('local_search_history');
-        set({ recentSearches: localStr ? JSON.parse(localStr) : [] });
-      }
-    }
-  },
+        if (!localStr) return [];
+        try {
+          const parsed = JSON.parse(localStr);
+          return Array.isArray(parsed) ? parsed.map(normalizeSearchResult) : [];
+        } catch {
+          return [];
+        }
+      };
 
-  saveToHistory: async (result: SearchResult, source: string) => {
-    const { user, token } = useAuthStore.getState();
-    const { query, recentSearches } = get();
-    const newRecent = [result, ...recentSearches.filter((r) => r.id !== result.id)].slice(0, 8);
-    set({ recentSearches: newRecent });
-    await SecureStore.setItemAsync('local_search_history', JSON.stringify(newRecent));
-
-    if (user && !user.is_guest && token) {
-      try {
-        await apiClient.post('/search/history', {
-          query_text: query || result.name,
-          selected_location_id: result.id,
-          result_source: source,
-          search_duration_ms: 0,
-        });
-      } catch {
-        // Local cache already persisted
+      if (user.is_guest || !token) {
+        set({ recentSearches: await loadLocal() });
+      } else {
+        try {
+          const response = await apiClient.get('/search/history');
+          const remote: SearchResult[] = (response.data?.data || [])
+            .filter((item: any) => Number(item?.latitude) !== 0 || Number(item?.longitude) !== 0)
+            .map(normalizeSearchResult);
+          const local = await loadLocal();
+          // Prefer local items that carry full address coordinates + merge remote
+          const merged = [...local];
+          for (const r of remote) {
+            if (!merged.some((m) => m.id === r.id || m.name === r.name)) {
+              merged.push(r);
+            }
+          }
+          set({ recentSearches: merged.slice(0, 8) });
+        } catch {
+          set({ recentSearches: await loadLocal() });
+        }
       }
-    }
-  },
-}));
+    },
+
+    saveToHistory: async (result: SearchResult, source: string) => {
+      const normalized = normalizeSearchResult(result);
+      const { user, token } = useAuthStore.getState();
+      const { recentSearches } = get();
+      const newRecent = [
+        normalized,
+        ...recentSearches.filter((r) => r.id !== normalized.id && r.name !== normalized.name),
+      ].slice(0, 8);
+      set({ recentSearches: newRecent });
+      await SecureStore.setItemAsync('local_search_history', JSON.stringify(newRecent));
+
+      if (user && !user.is_guest && token) {
+        try {
+          await apiClient.post('/search/history', {
+            query_text: normalized.name,
+            selected_location_id: normalized.is_transit_stop ? normalized.bus_stop_id : null,
+            result_source: source,
+            search_duration_ms: 0,
+          });
+        } catch {
+          // Local cache already persisted
+        }
+      }
+    },
+
+    clearHistory: async () => {
+      set({ recentSearches: [] });
+      await SecureStore.setItemAsync('local_search_history', JSON.stringify([]));
+    },
+  };
+});

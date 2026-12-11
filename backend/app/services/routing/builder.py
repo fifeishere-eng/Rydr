@@ -2,8 +2,17 @@ import datetime
 import uuid
 import networkx as nx
 from typing import List, Dict, Any, Tuple, Optional
-from app.schemas.journey import JourneyObject, JourneyLeg, Metric, Badge, TimelineItem
+from app.schemas.journey import JourneyObject, JourneyLeg, LegStop, Metric, Badge, TimelineItem
 from app.services.routing.estimators import ETAEstimator, FareEstimator
+from app.services.routing.geometry import (
+    GEOMETRY_SOURCE_CORRIDOR_DIRECT,
+    GEOMETRY_SOURCE_OSM_ROAD_APPROX,
+    OSM_ATTRIBUTION_TEXT,
+    encode_polyline,
+    extract_edge_coordinates,
+    resolve_leg_geometry_source,
+    stitch_coordinate_sequences,
+)
 
 
 MODE_DISPLAY_LABELS = {
@@ -25,6 +34,8 @@ class JourneyBuilder:
     def _build_leg_instruction(leg: JourneyLeg, is_transfer: bool = False) -> str:
         mode_label = MODE_DISPLAY_LABELS.get(leg.mode.lower(), leg.mode.upper())
         if leg.mode.lower() == "walk":
+            if leg.geometry_source == GEOMETRY_SOURCE_CORRIDOR_DIRECT:
+                return f"Walk ~{leg.duration_minutes} min (~{leg.distance_meters}m est.) from {leg.start_name} to {leg.end_name}."
             return f"Walk {leg.duration_minutes} min ({leg.distance_meters}m) from {leg.start_name} to {leg.end_name}."
         prefix = "Transfer and board" if is_transfer else "Board"
         route_part = f" ({leg.route_name})" if leg.route_name else ""
@@ -49,7 +60,9 @@ class JourneyBuilder:
 
         for path, score, metadata in scored_paths:
             legs: List[JourneyLeg] = []
+            leg_edge_sources: List[List[str]] = []
             current_leg: Optional[JourneyLeg] = None
+            current_leg_sources: List[str] = []
             cursor_time = base_departure
 
             for i in range(len(path) - 1):
@@ -79,6 +92,9 @@ class JourneyBuilder:
 
                 u_lat, u_lng = float(u_data.get("lat", 0.0)), float(u_data.get("lng", 0.0))
                 v_lat, v_lng = float(v_data.get("lat", 0.0)), float(v_data.get("lng", 0.0))
+                edge_coords, edge_geom_source = extract_edge_coordinates(
+                    edge_data, u_lat, u_lng, v_lat, v_lng
+                )
 
                 if current_leg and current_leg.mode == mode and current_leg.route_id == route_id:
                     current_leg.end_name = v_data.get("name", v)
@@ -89,15 +105,24 @@ class JourneyBuilder:
                     current_leg.fare_estimate = round(current_leg.fare_estimate + fare, 2)
                     cursor_time = cursor_time + datetime.timedelta(minutes=dur)
                     current_leg.arrival_time = cursor_time.isoformat()
-                    current_leg.coordinates.append([v_lat, v_lng])
+                    current_leg.coordinates = stitch_coordinate_sequences(
+                        [current_leg.coordinates, edge_coords]
+                    )
+                    if not current_leg.stops or current_leg.stops[-1].id != v:
+                        current_leg.stops.append(
+                            LegStop(id=v, name=v_data.get("name", v), lat=v_lat, lng=v_lng)
+                        )
+                    current_leg_sources.append(edge_geom_source)
                 else:
                     if current_leg:
                         legs.append(current_leg)
+                        leg_edge_sources.append(current_leg_sources)
 
                     wait_min = 5 if (legs and mode != "walk") else 0
                     leg_dep = cursor_time + datetime.timedelta(minutes=wait_min)
                     leg_arr = leg_dep + datetime.timedelta(minutes=dur)
                     cursor_time = leg_arr
+                    current_leg_sources = [edge_geom_source]
 
                     current_leg = JourneyLeg(
                         mode=mode,
@@ -111,7 +136,12 @@ class JourneyBuilder:
                         arrival_time=leg_arr.isoformat(),
                         duration_minutes=dur,
                         distance_meters=dist,
-                        coordinates=[[u_lat, u_lng], [v_lat, v_lng]],
+                        coordinates=stitch_coordinate_sequences([edge_coords]),
+                        stops=[
+                            LegStop(id=u, name=u_data.get("name", u), lat=u_lat, lng=u_lng),
+                            LegStop(id=v, name=v_data.get("name", v), lat=v_lat, lng=v_lng),
+                        ],
+                        geometry_source=edge_geom_source,
                         route_id=route_id,
                         route_name=route_name,
                         operator=operator,
@@ -124,13 +154,29 @@ class JourneyBuilder:
 
             if current_leg:
                 legs.append(current_leg)
+                leg_edge_sources.append(current_leg_sources)
 
             if not legs:
                 continue
 
-            # Populate clear step-by-step instructions
+            # Drop redundant 0m/<25m boundary walk legs when the journey already has transit legs
+            # (e.g. destination coordinate landed directly on the alighting bus stop).
+            if len(legs) >= 2 and legs[0].mode == "walk" and legs[0].distance_meters < 25:
+                legs.pop(0)
+                leg_edge_sources.pop(0)
+            if len(legs) >= 2 and legs[-1].mode == "walk" and legs[-1].distance_meters < 25:
+                legs.pop(-1)
+                leg_edge_sources.pop(-1)
+
+            # Finalize leg geometry provenance, encoded polylines, and clear instructions
             seen_transit = False
-            for leg in legs:
+            for leg, sources in zip(legs, leg_edge_sources):
+                leg.geometry_source = resolve_leg_geometry_source(sources)
+                if leg.geometry_source != GEOMETRY_SOURCE_CORRIDOR_DIRECT and len(leg.coordinates) >= 2:
+                    leg.polyline = encode_polyline(leg.coordinates)
+                else:
+                    leg.polyline = None
+
                 is_transfer = seen_transit and leg.mode != "walk"
                 leg.instruction = self._build_leg_instruction(leg, is_transfer=is_transfer)
                 if leg.mode != "walk":
@@ -166,6 +212,20 @@ class JourneyBuilder:
             )
             explanation = f"{transfer_text} {fare_disclaimer}"
 
+            geometry_sources = sorted({leg.geometry_source for leg in legs})
+            uses_osm_geometry = any(
+                leg.geometry_source in (GEOMETRY_SOURCE_OSM_ROAD_APPROX, "mixed")
+                for leg in legs
+            )
+            provenance_payload: Dict[str, Any] = {
+                "graph_snapshot_version": self.snapshot_version,
+                "fare_type": metadata.get("fare_type", "model_estimate"),
+                "duration_type": "model_estimate",
+                "geometry_sources": geometry_sources,
+            }
+            if uses_osm_geometry:
+                provenance_payload["map_attribution"] = OSM_ATTRIBUTION_TEXT
+
             journeys.append(
                 JourneyObject(
                     id=str(uuid.uuid4()),
@@ -184,11 +244,7 @@ class JourneyBuilder:
                     confidence_score=metadata.get("confidence_score", 0.8),
                     legs=legs,
                     explanation=explanation,
-                    provenance={
-                        "graph_snapshot_version": self.snapshot_version,
-                        "fare_type": metadata.get("fare_type", "model_estimate"),
-                        "duration_type": "model_estimate",
-                    },
+                    provenance=provenance_payload,
                     metrics=metrics,
                     badges=[],
                     timeline=timeline,

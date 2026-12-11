@@ -5,6 +5,13 @@ export interface RoutingPreferences {
   max_transfers: number | null;
 }
 
+export interface LegStop {
+  id?: string | null;
+  name: string;
+  lat: number;
+  lng: number;
+}
+
 export interface JourneyLeg {
   mode: string; // 'walk', 'danfo', 'brt', 'keke', 'bus', 'ferry'
   start_name: string;
@@ -19,6 +26,8 @@ export interface JourneyLeg {
   distance_meters: number;
   polyline: string | null;
   coordinates?: number[][]; // [[lat, lng], ...]
+  stops?: LegStop[];
+  geometry_source?: 'corridor_direct' | 'osm_road_approx' | 'verified_transit_path' | 'mixed' | string;
   route_id: string | null;
   route_name?: string | null;
   operator: string | null;
@@ -74,15 +83,34 @@ export interface JourneyObject {
   isDemoData?: boolean;
 }
 
+export type RouteFailureReason =
+  | 'no_scheduled_service'
+  | 'no_nearby_transit_stop'
+  | 'no_connecting_route'
+  | 'backend_error'
+  | 'network_error'
+  | 'canceled';
+
+export type DepartureTimeMode = 'now' | 'time' | 'datetime';
+
 export interface RouteGenerationResult {
   journeys: JourneyObject[];
   dataSource: 'live_graph' | 'demo_preview' | 'unavailable';
   graphSnapshotVersion?: string | null;
   errorMessage?: string;
+  failureReason?: RouteFailureReason;
+  serviceWindowHint?: string | null;
+  nextServiceDepartureTime?: string | null;
+  coverageDetail?: Record<string, any> | null;
+  httpStatus?: number;
 }
 
 export interface RouteGenerationResponse {
   journeys: JourneyObject[];
   data_source?: string;
   graph_snapshot_version?: string | null;
+  empty_reason?: string | null;
+  service_window_hint?: string | null;
+  next_service_departure_time?: string | null;
+  coverage_detail?: Record<string, any> | null;
 }

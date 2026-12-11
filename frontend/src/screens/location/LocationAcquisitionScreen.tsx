@@ -1,12 +1,45 @@
 import React, { useEffect } from 'react';
-import { View, Text, StyleSheet, SafeAreaView, ActivityIndicator, TouchableOpacity } from 'react-native';
-import { useNavigation, useRoute } from '@react-navigation/native';
-import { useLocationStore } from '../../store/useLocationStore';
+import {
+  View,
+  Text,
+  StyleSheet,
+  SafeAreaView,
+  ActivityIndicator,
+  TouchableOpacity,
+} from 'react-native';
+import { useIsFocused, useNavigation, useRoute } from '@react-navigation/native';
+import {
+  LocationStatus,
+  WebGeoFailureReason,
+  useLocationStore,
+} from '../../store/useLocationStore';
 import { useAppTheme } from '../../components/ThemeProvider';
+
+function getFailureHeading(status: LocationStatus, reason: WebGeoFailureReason | null): string {
+  if (reason === 'os_location_blocked') {
+    return 'Device Location Services Blocked';
+  }
+  if (reason === 'insecure_context') {
+    return 'Secure Connection Required';
+  }
+  switch (status) {
+    case 'DENIED':
+      return 'Location Permission Denied';
+    case 'TIMEOUT':
+      return 'Location Timed Out';
+    case 'UNAVAILABLE':
+      return 'Location Unavailable';
+    case 'ERROR':
+      return 'Unable to Match Stop';
+    default:
+      return 'Location Unavailable';
+  }
+}
 
 export const LocationAcquisitionScreen = () => {
   const navigation = useNavigation<any>();
   const route = useRoute<any>();
+  const isFocused = useIsFocused();
   const { theme } = useAppTheme();
 
   const destinationId: string | null = route?.params?.destinationId ?? null;
@@ -14,29 +47,55 @@ export const LocationAcquisitionScreen = () => {
   const destinationLat: number | null = route?.params?.destinationLat ?? null;
   const destinationLng: number | null = route?.params?.destinationLng ?? null;
 
-  const { status, errorMessage, originObject, isRetrying, requestLocation, cancelRequest } = useLocationStore();
+  const {
+    status,
+    errorMessage,
+    failureReason,
+    originObject,
+    originSource,
+    lastAcquiredCoords,
+    isRetrying,
+    requestLocation,
+    cancelRequest,
+  } = useLocationStore();
 
   useEffect(() => {
     requestLocation();
     return () => cancelRequest();
-  }, []);
+  }, [requestLocation, cancelRequest]);
 
+  // Only auto-navigate when this screen is actively focused AND the origin came from live GPS.
+  // Prevents manual origin selection in DestinationSearch from triggering a second RouteSelection mount.
   useEffect(() => {
-    if (status === 'SUCCESS' && originObject) {
+    if (isFocused && status === 'SUCCESS' && originObject && originSource === 'gps') {
       const timer = setTimeout(() => {
         navigation.replace('RouteSelection', {
           origin: originObject,
+          originSource: 'gps',
+          passengerStartCoords: lastAcquiredCoords,
           destinationId,
           destinationName,
           destinationLat,
           destinationLng,
         });
-      }, 900);
+      }, 750);
       return () => clearTimeout(timer);
     }
-  }, [status, originObject]);
+  }, [
+    isFocused,
+    status,
+    originObject,
+    originSource,
+    lastAcquiredCoords,
+    navigation,
+    destinationId,
+    destinationName,
+    destinationLat,
+    destinationLng,
+  ]);
 
   const handleManualSelection = () => {
+    cancelRequest();
     navigation.navigate('DestinationSearch', {
       mode: 'origin',
       pendingDestination: {
@@ -48,18 +107,30 @@ export const LocationAcquisitionScreen = () => {
     });
   };
 
+  const isFailureState =
+    status === 'DENIED' ||
+    status === 'UNAVAILABLE' ||
+    status === 'TIMEOUT' ||
+    status === 'ERROR';
+
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.colors.background }]}>
       <View style={styles.topRow}>
         <TouchableOpacity
           style={styles.closeBtn}
-          onPress={() => navigation.goBack()}
+          onPress={() => {
+            cancelRequest();
+            navigation.goBack();
+          }}
           accessibilityRole="button"
           accessibilityLabel="Cancel location detection"
         >
           <Text style={[styles.closeText, { color: theme.colors.text }]}>✕</Text>
         </TouchableOpacity>
-        <Text style={[styles.destPreview, { color: theme.colors.textSecondary }]} numberOfLines={1}>
+        <Text
+          style={[styles.destPreview, { color: theme.colors.textSecondary }]}
+          numberOfLines={1}
+        >
           To: {destinationName}
         </Text>
       </View>
@@ -67,9 +138,15 @@ export const LocationAcquisitionScreen = () => {
       <View style={styles.centerContainer}>
         {(status === 'IDLE' || status === 'ACQUIRING' || status === 'RESOLVING') && (
           <>
-            <ActivityIndicator size="large" color={theme.colors.primary} style={{ marginBottom: 20 }} />
+            <ActivityIndicator
+              size="large"
+              color={theme.colors.primary}
+              style={{ marginBottom: 20 }}
+            />
             <Text style={[styles.title, { color: theme.colors.text }]}>
-              {status === 'RESOLVING' ? 'Matching nearest Lagos stop...' : 'Pinpointing your starting location...'}
+              {status === 'RESOLVING'
+                ? 'Matching nearest Lagos stop...'
+                : 'Pinpointing your starting location...'}
             </Text>
             <Text style={[styles.subtitle, { color: theme.colors.textSecondary }]}>
               {isRetrying
@@ -82,7 +159,9 @@ export const LocationAcquisitionScreen = () => {
               accessibilityRole="button"
               accessibilityLabel="Choose starting stop manually"
             >
-              <Text style={[styles.secondaryText, { color: theme.colors.primary }]}>Choose Starting Stop Manually</Text>
+              <Text style={[styles.secondaryText, { color: theme.colors.primary }]}>
+                Enter Starting Address or Stop
+              </Text>
             </TouchableOpacity>
           </>
         )}
@@ -93,7 +172,9 @@ export const LocationAcquisitionScreen = () => {
               <Text style={[styles.okText, { color: theme.colors.primary }]}>✓</Text>
             </View>
             <Text style={[styles.title, { color: theme.colors.text }]}>Origin Confirmed</Text>
-            <Text style={[styles.subtitle, { color: theme.colors.textSecondary }]}>{originObject.name}</Text>
+            <Text style={[styles.subtitle, { color: theme.colors.textSecondary }]}>
+              {originObject.name}
+            </Text>
             {originObject.snapped && (
               <View style={[styles.pill, { backgroundColor: theme.colors.primarySoft }]}>
                 <Text style={[styles.pillText, { color: theme.colors.primary }]}>
@@ -101,18 +182,33 @@ export const LocationAcquisitionScreen = () => {
                 </Text>
               </View>
             )}
+            <TouchableOpacity
+              style={[
+                styles.secondaryBtn,
+                { borderColor: theme.colors.border, marginTop: 20 },
+              ]}
+              onPress={handleManualSelection}
+              accessibilityRole="button"
+              accessibilityLabel="Choose a different starting stop manually"
+            >
+              <Text style={[styles.secondaryText, { color: theme.colors.primary }]}>
+                Choose Different Starting Location
+              </Text>
+            </TouchableOpacity>
           </>
         )}
 
-        {(status === 'DENIED' || status === 'ERROR') && (
+        {isFailureState && (
           <>
             <View style={[styles.okBadge, { backgroundColor: theme.colors.warningSoft }]}>
               <Text style={[styles.okText, { color: theme.colors.warning }]}>!</Text>
             </View>
             <Text style={[styles.title, { color: theme.colors.text }]}>
-              {status === 'DENIED' ? 'Location Permission Needed' : 'Location Unavailable'}
+              {getFailureHeading(status, failureReason)}
             </Text>
-            <Text style={[styles.subtitle, { color: theme.colors.textSecondary }]}>{errorMessage}</Text>
+            <Text style={[styles.subtitle, { color: theme.colors.textSecondary }]}>
+              {errorMessage}
+            </Text>
 
             <TouchableOpacity
               style={[styles.primaryBtn, { backgroundColor: theme.colors.primary }]}
@@ -120,7 +216,9 @@ export const LocationAcquisitionScreen = () => {
               accessibilityRole="button"
               accessibilityLabel="Retry GPS location acquisition"
             >
-              <Text style={[styles.primaryText, { color: theme.colors.textOnPrimary }]}>Try GPS Again</Text>
+              <Text style={[styles.primaryText, { color: theme.colors.textOnPrimary }]}>
+                Try GPS Again
+              </Text>
             </TouchableOpacity>
 
             <TouchableOpacity
@@ -129,7 +227,9 @@ export const LocationAcquisitionScreen = () => {
               accessibilityRole="button"
               accessibilityLabel="Select starting location manually"
             >
-              <Text style={[styles.secondaryText, { color: theme.colors.primary }]}>Select Starting Stop Manually</Text>
+              <Text style={[styles.secondaryText, { color: theme.colors.primary }]}>
+                Enter Starting Address or Stop
+              </Text>
             </TouchableOpacity>
           </>
         )}
@@ -145,14 +245,35 @@ const styles = StyleSheet.create({
   closeText: { fontSize: 20, fontWeight: '700' },
   destPreview: { flex: 1, fontSize: 14, fontWeight: '600' },
   centerContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 28 },
-  okBadge: { width: 64, height: 64, borderRadius: 32, alignItems: 'center', justifyContent: 'center', marginBottom: 16 },
+  okBadge: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 16,
+  },
   okText: { fontSize: 28, fontWeight: '800' },
   title: { fontSize: 22, fontWeight: '800', textAlign: 'center', marginBottom: 8 },
   subtitle: { fontSize: 15, textAlign: 'center', lineHeight: 22, marginBottom: 24 },
   pill: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999 },
   pillText: { fontSize: 12, fontWeight: '700' },
-  primaryBtn: { minHeight: 52, width: '100%', borderRadius: 14, alignItems: 'center', justifyContent: 'center', marginBottom: 12 },
+  primaryBtn: {
+    minHeight: 52,
+    width: '100%',
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 12,
+  },
   primaryText: { fontSize: 16, fontWeight: '700' },
-  secondaryBtn: { minHeight: 48, width: '100%', borderRadius: 14, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  secondaryBtn: {
+    minHeight: 48,
+    width: '100%',
+    borderRadius: 14,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   secondaryText: { fontSize: 15, fontWeight: '700' },
 });

@@ -46,7 +46,7 @@ const SplashScreen = () => {
 };
 
 export const RootNavigator = () => {
-  const { user, isLoading: isAuthLoading, restoreSession } = useAuthStore();
+  const { user, isInitializing: isAuthInitializing, restoreSession, authEntryIntent } = useAuthStore();
   const { hasCompletedOnboarding, isLoading: isOnboardingLoading, checkOnboardingStatus } = useOnboardingStore();
 
   useEffect(() => {
@@ -54,15 +54,26 @@ export const RootNavigator = () => {
     checkOnboardingStatus();
   }, []);
 
-  if (isAuthLoading || isOnboardingLoading) {
+  if (isAuthInitializing || isOnboardingLoading) {
     return <SplashScreen />;
   }
 
   const hasAccess = user !== null;
+  const onboardingDone = hasCompletedOnboarding || Boolean(user?.onboarding_completed);
+  const authInitialRoute =
+    authEntryIntent === 'upgrade_signup'
+      ? 'SignUp'
+      : authEntryIntent === 'upgrade_signin' || authEntryIntent === 'reauth_signin'
+        ? 'SignIn'
+        : 'Welcome';
 
   return (
     <NavigationContainer>
-      <Stack.Navigator screenOptions={{ headerShown: false }}>
+      <Stack.Navigator
+        key={hasAccess ? 'app-stack' : `auth-${authInitialRoute}`}
+        initialRouteName={!hasAccess ? authInitialRoute : undefined}
+        screenOptions={{ headerShown: false }}
+      >
         {!hasAccess ? (
           <Stack.Group>
             <Stack.Screen name="Welcome" component={WelcomeScreen} />
@@ -70,7 +81,7 @@ export const RootNavigator = () => {
             <Stack.Screen name="SignUp" component={SignUpScreen} />
             <Stack.Screen name="PasswordReset" component={PasswordResetScreen} />
           </Stack.Group>
-        ) : !hasCompletedOnboarding ? (
+        ) : !onboardingDone ? (
           <Stack.Group>
             <Stack.Screen name="HowItWorks" component={HowItWorksScreen} />
             <Stack.Screen name="LocationPermission" component={LocationPermissionScreen} />

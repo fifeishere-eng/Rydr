@@ -2,84 +2,112 @@ import { LocationData } from './LocationTrackingProvider';
 import { NavigationEventBus, NavigationEventType } from './NavigationEventBus';
 
 interface FilterConfig {
-  minAccuracyMeters: number;
+  maxAccuracyMeters: number;
+  maxAgeMs: number;
   minTimeDeltaMs: number;
-  maxSpeedMps: number; // Max realistic speed (e.g. ~45 m/s or 160 km/h)
+  maxSpeedMps: number; // Max realistic speed (~45 m/s or 162 km/h)
 }
 
 /**
- * Acts as a firewall between raw GPS data and the navigation pipeline.
- * Discards impossible jumps, extremely inaccurate signals, and too-frequent updates.
+ * Validates incoming passenger GPS fixes before updating the map and journey stages.
+ * - Accepts `accuracy === 0` (emulated / DevTools overrides) and urban GPS up to 150m.
+ * - Rejects stale fixes (> 60s old), non-finite coordinates, and impossible teleport jumps.
+ * - Emits `GPSDegraded` cleanly after repeated low-accuracy or stale fixes.
  */
 export class GPSFilterLayer {
   private lastLocation: LocationData | null = null;
   private consecutiveBadSignals = 0;
-  
+
   private config: FilterConfig = {
-    minAccuracyMeters: 50,  // Reject fixes worse than 50m accuracy
-    minTimeDeltaMs: 1000,   // Rate limit updates to 1 per second
-    maxSpeedMps: 45         // Reject impossible speeds (162 km/h)
+    maxAccuracyMeters: 150,
+    maxAgeMs: 60000,
+    minTimeDeltaMs: 900,
+    maxSpeedMps: 45,
   };
 
-  /**
-   * Processes a raw location. Returns true if valid and should be propagated.
-   */
-  process(rawLocation: LocationData): boolean {
-    if (rawLocation.accuracy > this.config.minAccuracyMeters) {
-      this.handleDegradation();
-      return false; // Too inaccurate
+  process(rawLocation: LocationData, nowMs: number = Date.now()): boolean {
+    if (
+      !Number.isFinite(rawLocation.latitude) ||
+      !Number.isFinite(rawLocation.longitude) ||
+      (rawLocation.latitude === 0 && rawLocation.longitude === 0)
+    ) {
+      this.handleDegradation('invalid_coords', rawLocation.accuracy);
+      return false;
+    }
+
+    // Stale location protection
+    if (
+      typeof rawLocation.timestamp === 'number' &&
+      rawLocation.timestamp > 0 &&
+      nowMs - rawLocation.timestamp > this.config.maxAgeMs
+    ) {
+      this.handleDegradation('stale', rawLocation.accuracy);
+      return false;
+    }
+
+    // Allow accuracy === 0 (DevTools override) up to 150m urban accuracy
+    const hasAccuracy =
+      typeof rawLocation.accuracy === 'number' &&
+      Number.isFinite(rawLocation.accuracy) &&
+      rawLocation.accuracy >= 0;
+
+    if (hasAccuracy && rawLocation.accuracy > this.config.maxAccuracyMeters) {
+      this.handleDegradation('low_accuracy', rawLocation.accuracy);
+      return false;
     }
 
     if (this.lastLocation) {
       const timeDelta = rawLocation.timestamp - this.lastLocation.timestamp;
-      
-      if (timeDelta < this.config.minTimeDeltaMs) {
-        return false; // Too frequent
+      if (timeDelta >= 0 && timeDelta < this.config.minTimeDeltaMs) {
+        return false;
       }
 
-      const dist = this.haversine(
-        this.lastLocation.latitude, this.lastLocation.longitude,
-        rawLocation.latitude, rawLocation.longitude
-      );
-      
-      const speed = (dist / (timeDelta / 1000));
-      
-      if (speed > this.config.maxSpeedMps) {
-        // Impossible jump (e.g. GPS reflection or teleporting)
-        return false;
+      if (timeDelta > 0) {
+        const dist = this.haversine(
+          this.lastLocation.latitude,
+          this.lastLocation.longitude,
+          rawLocation.latitude,
+          rawLocation.longitude
+        );
+        const speed = dist / (timeDelta / 1000);
+        if (speed > this.config.maxSpeedMps) {
+          return false;
+        }
       }
     }
 
-    // Reset bad signal counter on a good fix
     this.consecutiveBadSignals = 0;
     this.lastLocation = rawLocation;
-    
-    // Publish validated position to the rest of the navigation engine
     NavigationEventBus.publish(NavigationEventType.PositionUpdated, rawLocation);
-    
     return true;
   }
 
-  private handleDegradation() {
+  reset(): void {
+    this.lastLocation = null;
+    this.consecutiveBadSignals = 0;
+  }
+
+  private handleDegradation(reason: string, accuracy?: number) {
     this.consecutiveBadSignals++;
-    if (this.consecutiveBadSignals > 3) {
-      NavigationEventBus.publish(NavigationEventType.GPSDegraded, { 
-        accuracy: this.lastLocation?.accuracy 
+    if (this.consecutiveBadSignals >= 3) {
+      NavigationEventBus.publish(NavigationEventType.GPSDegraded, {
+        reason,
+        accuracy: accuracy ?? this.lastLocation?.accuracy,
       });
     }
   }
 
   private haversine(lat1: number, lon1: number, lat2: number, lon2: number): number {
-    const R = 6371e3; // meters
-    const phi1 = lat1 * Math.PI/180;
-    const phi2 = lat2 * Math.PI/180;
-    const deltaPhi = (lat2-lat1) * Math.PI/180;
-    const deltaLambda = (lon2-lon1) * Math.PI/180;
+    const R = 6371e3;
+    const phi1 = (lat1 * Math.PI) / 180;
+    const phi2 = (lat2 * Math.PI) / 180;
+    const deltaPhi = ((lat2 - lat1) * Math.PI) / 180;
+    const deltaLambda = ((lon2 - lon1) * Math.PI) / 180;
 
-    const a = Math.sin(deltaPhi/2) * Math.sin(deltaPhi/2) +
-              Math.cos(phi1) * Math.cos(phi2) *
-              Math.sin(deltaLambda/2) * Math.sin(deltaLambda/2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+    const a =
+      Math.sin(deltaPhi / 2) * Math.sin(deltaPhi / 2) +
+      Math.cos(phi1) * Math.cos(phi2) * Math.sin(deltaLambda / 2) * Math.sin(deltaLambda / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     return R * c;
   }
 }

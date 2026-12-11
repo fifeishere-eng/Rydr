@@ -33,41 +33,41 @@ export interface ThemeColors {
 }
 
 export const MODE_COLORS: Record<string, { bg: string; fg: string; label: string; short: string }> = {
-  brt: { bg: '#2563EB', fg: '#FFFFFF', label: 'BRT Bus', short: 'BRT' },
+  brt: { bg: '#1D4ED8', fg: '#FFFFFF', label: 'BRT Bus', short: 'BRT' },
   danfo: { bg: '#D97706', fg: '#FFFFFF', label: 'Danfo', short: 'Danfo' },
-  keke: { bg: '#059669', fg: '#FFFFFF', label: 'Keke Napep', short: 'Keke' },
+  keke: { bg: '#0B875B', fg: '#FFFFFF', label: 'Keke Napep', short: 'Keke' },
   bus: { bg: '#0F766E', fg: '#FFFFFF', label: 'Bus', short: 'Bus' },
   ferry: { bg: '#0284C7', fg: '#FFFFFF', label: 'Ferry', short: 'Ferry' },
-  walk: { bg: '#64748B', fg: '#FFFFFF', label: 'Walk', short: 'Walk' },
+  walk: { bg: '#475569', fg: '#FFFFFF', label: 'Walk', short: 'Walk' },
 };
 
 export const LIGHT_COLORS: ThemeColors = {
-  primary: '#0F9D68',        // Rydr Mobility Emerald
-  primaryLight: '#34D399',
-  primaryDark: '#06764E',
-  primarySoft: '#E6F7F0',
-  secondary: '#F59E0B',      // Lagos Transit Amber
-  secondarySoft: '#FEF3C7',
-  background: '#F4F6F8',
+  primary: '#0B875B',         // Refined Rydr Emerald (high AA contrast on white)
+  primaryLight: '#10B981',
+  primaryDark: '#066644',
+  primarySoft: '#E3F5ED',
+  secondary: '#D97706',       // Restrained Lagos Danfo Warm Amber
+  secondarySoft: '#FEF3D6',
+  background: '#F6F8F7',      // Warm alabaster neutral canvas
   surface: '#FFFFFF',
-  surfaceSubtle: '#EDF1F5',
+  surfaceSubtle: '#EEF3F1',   // Soft sage-mist input well
   surfaceElevated: '#FFFFFF',
-  text: '#0F172A',
-  textSecondary: '#475569',
-  textMuted: '#64748B',
+  text: '#0F1A17',            // Deep charcoal-pine ink
+  textSecondary: '#475A54',
+  textMuted: '#687B75',
   textOnPrimary: '#FFFFFF',
-  border: '#E2E8F0',
-  borderStrong: '#CBD5E1',
-  success: '#059669',
-  successSoft: '#DCFCE7',
+  border: '#DCE5E1',
+  borderStrong: '#C0CFC9',
+  success: '#0B875B',
+  successSoft: '#E3F5ED',
   error: '#DC2626',
   errorSoft: '#FEE2E2',
-  warning: '#D97706',
+  warning: '#B45309',
   warningSoft: '#FEF3C7',
-  info: '#2563EB',
+  info: '#1D4ED8',
   infoSoft: '#DBEAFE',
-  overlay: 'rgba(15, 23, 42, 0.55)',
-  mapBg: '#E7EEF2',
+  overlay: 'rgba(10, 22, 18, 0.50)',
+  mapBg: '#E6EFEA',
   mapRoad: '#CBD5E1',
   mapWater: '#BFDBFE',
 };
@@ -77,18 +77,18 @@ export const DARK_COLORS: ThemeColors = {
   primaryLight: '#6EE7B7',
   primaryDark: '#0F9D68',
   primarySoft: 'rgba(34, 197, 139, 0.16)',
-  secondary: '#FBBF24',
-  secondarySoft: 'rgba(251, 191, 36, 0.16)',
-  background: '#0B1215',
-  surface: '#131E24',
-  surfaceSubtle: '#1B2A32',
-  surfaceElevated: '#1E2E37',
-  text: '#F8FAFC',
-  textSecondary: '#CBD5E1',
-  textMuted: '#94A3B8',
-  textOnPrimary: '#062117',
-  border: '#24353F',
-  borderStrong: '#334B59',
+  secondary: '#F59E0B',
+  secondarySoft: 'rgba(245, 158, 11, 0.16)',
+  background: '#0B1311',
+  surface: '#121E1B',
+  surfaceSubtle: '#1A2B26',
+  surfaceElevated: '#1F332D',
+  text: '#F5FAF8',
+  textSecondary: '#BDD0C9',
+  textMuted: '#89A198',
+  textOnPrimary: '#052016',
+  border: '#243832',
+  borderStrong: '#344F47',
   success: '#34D399',
   successSoft: 'rgba(52, 211, 153, 0.16)',
   error: '#F87171',
@@ -98,12 +98,11 @@ export const DARK_COLORS: ThemeColors = {
   info: '#60A5FA',
   infoSoft: 'rgba(96, 165, 250, 0.16)',
   overlay: 'rgba(0, 0, 0, 0.72)',
-  mapBg: '#0E1B21',
-  mapRoad: '#243842',
+  mapBg: '#0E1B18',
+  mapRoad: '#243832',
   mapWater: '#102A3A',
 };
 
-// Backwards-compatible static alias for legacy modules during transition
 export const COLORS = LIGHT_COLORS;
 
 export const TYPOGRAPHY = {
@@ -149,24 +148,24 @@ export const BORDER_RADIUS = {
 
 export const SHADOWS = {
   sm: {
-    shadowColor: '#000',
+    shadowColor: '#0F1A17',
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.06,
-    shadowRadius: 4,
+    shadowOpacity: 0.05,
+    shadowRadius: 5,
     elevation: 2,
   },
   md: {
-    shadowColor: '#000',
+    shadowColor: '#0F1A17',
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.08,
-    shadowRadius: 10,
+    shadowOpacity: 0.07,
+    shadowRadius: 12,
     elevation: 4,
   },
   lg: {
-    shadowColor: '#000',
+    shadowColor: '#0F1A17',
     shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.12,
-    shadowRadius: 18,
+    shadowOpacity: 0.10,
+    shadowRadius: 20,
     elevation: 8,
   },
 };

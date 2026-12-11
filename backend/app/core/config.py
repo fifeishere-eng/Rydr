@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     MAX_SNAP_DISTANCE_METERS: float = 1000.0  # 1 km by default
 
     # Auth & Security Settings
+    # Expected Firebase project identifier (e.g. rydr-2f9b9) for token audience validation
+    FIREBASE_PROJECT_ID: Optional[str] = None
     # FIREBASE_SERVICE_ACCOUNT accepts an inline JSON string (recommended for Railway secret variables)
     # or a filesystem path to a service-account JSON file.
     # Standard GOOGLE_APPLICATION_CREDENTIALS is also supported automatically.
@@ -124,6 +126,16 @@ class Settings(BaseSettings):
     WALKING_ROUTING_PROVIDER: str = "auto"  # auto | ors | osrm | disabled
     OSRM_FOOT_BASE_URL: str = "https://routing.openstreetmap.de/routed-foot"
     WALKING_ROUTING_CACHE_TTL_SECONDS: int = 600
+
+    # Server-side Universal Address Search & Geocoding Provider
+    # Supported values: "photon" (default, free open-source OSM autocomplete), "ors" (Pelias via OpenRouteService), "nominatim", "disabled"
+    GEOCODING_PROVIDER: str = "photon"
+    # Swap to a self-hosted Photon instance URL for high-volume commercial production
+    PHOTON_BASE_URL: str = "https://photon.komoot.io"
+    NOMINATIM_BASE_URL: str = "https://nominatim.openstreetmap.org"
+    GEOCODING_TIMEOUT_SECONDS: float = 7.5
+    GEOCODING_CACHE_TTL_SECONDS: int = 600
+    GEOCODING_MAX_REQUESTS_PER_MINUTE: int = 45
     GEOCODING_USER_AGENT: str = "Rydr-Lagos-Transit/1.0 (+https://rydr.ng)"
 
     model_config = SettingsConfigDict(

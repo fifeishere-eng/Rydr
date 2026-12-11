@@ -198,6 +198,10 @@ class Edge(Base):
     confidence_score = Column(Float, default=0.8, nullable=False)
     status = Column(String, default="active", nullable=False, index=True)
 
+    # Road-aligned geometry cache (optional; null means stop-to-stop corridor_direct)
+    geometry_polyline = Column(Text, nullable=True)  # Precision-5 Google encoded polyline ([lat, lng])
+    geometry_source = Column(String, nullable=True)  # corridor_direct, osm_road_approx, verified_transit_path
+
     # Provenance & Verification
     source_id = Column(String, ForeignKey("data_sources.id"), nullable=True)
     verification_status = Column(String, default="unverified", nullable=False)

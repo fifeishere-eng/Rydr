@@ -1,5 +1,14 @@
 import React, { useState } from 'react';
-import { View, Text, TextInput, StyleSheet, TouchableOpacity, SafeAreaView, ActivityIndicator } from 'react-native';
+import {
+  View,
+  Text,
+  TextInput,
+  StyleSheet,
+  TouchableOpacity,
+  SafeAreaView,
+  ActivityIndicator,
+  ScrollView,
+} from 'react-native';
 import { useNavigation } from '@react-navigation/native';
 import { useAuthStore } from '../../store/useAuthStore';
 import { useAppTheme } from '../../components/ThemeProvider';
@@ -9,9 +18,27 @@ export const SignInScreen = () => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
-  const { syncUser, isLoading } = useAuthStore();
+  const {
+    signInWithEmail,
+    signInWithGoogle,
+    cancelGuestUpgrade,
+    pendingGuestUser,
+    isLoading,
+  } = useAuthStore();
   const navigation = useNavigation<any>();
   const { theme } = useAppTheme();
+
+  const handleBack = async () => {
+    if (navigation.canGoBack()) {
+      navigation.goBack();
+      return;
+    }
+    if (pendingGuestUser) {
+      await cancelGuestUpgrade();
+    } else {
+      navigation.navigate('Welcome');
+    }
+  };
 
   const handleSignIn = async () => {
     try {
@@ -20,11 +47,28 @@ export const SignInScreen = () => {
         setError('Please enter your email address and password.');
         return;
       }
-      const normalizedEmail = email.trim().toLowerCase();
-      const uid = `user_${normalizedEmail.replace(/[^a-z0-9]/g, '_')}`;
-      await syncUser(`dev:${uid}:passenger`, uid, normalizedEmail, normalizedEmail.split('@')[0], 'email');
+      await signInWithEmail(email.trim(), password);
     } catch (e: any) {
-      setError(e?.response?.data?.message || e?.message || 'Unable to sign in. Please verify your connection or use Guest access.');
+      setError(
+        e?.response?.data?.message ||
+          e?.response?.data?.detail ||
+          e?.message ||
+          'Unable to sign in. Please verify your credentials or continue as Guest.'
+      );
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    try {
+      setError('');
+      await signInWithGoogle();
+    } catch (e: any) {
+      setError(
+        e?.response?.data?.message ||
+          e?.response?.data?.detail ||
+          e?.message ||
+          'Unable to complete Google Sign-In right now.'
+      );
     }
   };
 
@@ -32,21 +76,42 @@ export const SignInScreen = () => {
     <SafeAreaView style={[styles.container, { backgroundColor: theme.colors.background }]}>
       <View style={styles.header}>
         <TouchableOpacity
-          onPress={() => navigation.goBack()}
+          onPress={handleBack}
           style={styles.backBtn}
           accessibilityRole="button"
-          accessibilityLabel="Back to Welcome"
+          accessibilityLabel={pendingGuestUser ? 'Back to Guest Session' : 'Back to Welcome'}
         >
-          <Text style={[styles.backText, { color: theme.colors.primary }]}>← Back</Text>
+          <Text style={[styles.backText, { color: theme.colors.primary }]}>
+            {pendingGuestUser ? '← Continue as Guest' : '← Back'}
+          </Text>
         </TouchableOpacity>
         <RydrLogo size="sm" />
       </View>
 
-      <View style={styles.content}>
+      <ScrollView
+        style={styles.content}
+        contentContainerStyle={styles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+      >
         <Text style={[styles.title, { color: theme.colors.text }]}>Welcome back</Text>
         <Text style={[styles.subtitle, { color: theme.colors.textSecondary }]}>
-          Sign in to Rydr to access your saved Lagos stops and trip history.
+          {pendingGuestUser
+            ? 'Sign in to link your saved Lagos places and trips to your Rydr account.'
+            : 'Sign in to Rydr to access your saved Lagos stops and trip history.'}
         </Text>
+
+        {pendingGuestUser ? (
+          <View
+            style={[
+              styles.infoBox,
+              { backgroundColor: theme.colors.primarySoft, borderColor: theme.colors.primary },
+            ]}
+          >
+            <Text style={[styles.infoText, { color: theme.colors.primary }]}>
+              Saved places from your current guest session will be preserved and synced once signed in.
+            </Text>
+          </View>
+        ) : null}
 
         {error ? (
           <View style={[styles.errorBox, { backgroundColor: theme.colors.errorSoft }]}>
@@ -68,6 +133,7 @@ export const SignInScreen = () => {
             value={email}
             onChangeText={setEmail}
             autoCapitalize="none"
+            autoComplete="email"
             keyboardType="email-address"
             placeholder="you@example.com"
             placeholderTextColor={theme.colors.textMuted}
@@ -89,21 +155,37 @@ export const SignInScreen = () => {
             value={password}
             onChangeText={setPassword}
             secureTextEntry
+            autoComplete="password"
             placeholder="Enter password"
             placeholderTextColor={theme.colors.textMuted}
             accessibilityLabel="Password"
           />
         </View>
 
-        <TouchableOpacity
-          style={styles.forgotPassword}
-          onPress={() => navigation.navigate('PasswordReset')}
-          accessibilityRole="button"
-          accessibilityLabel="Forgot password"
-        >
-          <Text style={[styles.forgotPasswordText, { color: theme.colors.primary }]}>Forgot Password?</Text>
-        </TouchableOpacity>
-      </View>
+        <View style={styles.linksRow}>
+          <TouchableOpacity
+            style={styles.forgotPassword}
+            onPress={() => navigation.navigate('SignUp')}
+            accessibilityRole="button"
+            accessibilityLabel="Create a new Rydr account"
+          >
+            <Text style={[styles.forgotPasswordText, { color: theme.colors.textSecondary }]}>
+              Create account
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.forgotPassword}
+            onPress={() => navigation.navigate('PasswordReset')}
+            accessibilityRole="button"
+            accessibilityLabel="Forgot password"
+          >
+            <Text style={[styles.forgotPasswordText, { color: theme.colors.primary }]}>
+              Forgot Password?
+            </Text>
+          </TouchableOpacity>
+        </View>
+      </ScrollView>
 
       <View style={styles.footer}>
         <TouchableOpacity
@@ -116,8 +198,25 @@ export const SignInScreen = () => {
           {isLoading ? (
             <ActivityIndicator color={theme.colors.textOnPrimary} />
           ) : (
-            <Text style={[styles.primaryButtonText, { color: theme.colors.textOnPrimary }]}>Sign In</Text>
+            <Text style={[styles.primaryButtonText, { color: theme.colors.textOnPrimary }]}>
+              Sign In
+            </Text>
           )}
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[
+            styles.googleButton,
+            { backgroundColor: theme.colors.surface, borderColor: theme.colors.borderStrong },
+          ]}
+          onPress={handleGoogleSignIn}
+          disabled={isLoading}
+          accessibilityRole="button"
+          accessibilityLabel="Continue with Google"
+        >
+          <Text style={[styles.googleButtonText, { color: theme.colors.text }]}>
+            Continue with Google
+          </Text>
         </TouchableOpacity>
       </View>
     </SafeAreaView>
@@ -129,17 +228,29 @@ const styles = StyleSheet.create({
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 16 },
   backBtn: { minHeight: 44, justifyContent: 'center' },
   backText: { fontSize: 15, fontWeight: '600' },
-  content: { flex: 1, paddingHorizontal: 24, paddingTop: 12 },
+  content: { flex: 1 },
+  scrollContent: { paddingHorizontal: 24, paddingTop: 12, paddingBottom: 24 },
   title: { fontSize: 26, fontWeight: '800', marginBottom: 6 },
-  subtitle: { fontSize: 15, lineHeight: 22, marginBottom: 24 },
+  subtitle: { fontSize: 15, lineHeight: 22, marginBottom: 20 },
+  infoBox: { padding: 12, borderRadius: 10, borderWidth: 1, marginBottom: 16 },
+  infoText: { fontSize: 13, fontWeight: '600', lineHeight: 18 },
   errorBox: { padding: 12, borderRadius: 10, marginBottom: 16 },
   errorText: { fontSize: 13, fontWeight: '600' },
   formGroup: { marginBottom: 16 },
   label: { fontSize: 14, fontWeight: '600', marginBottom: 6 },
   input: { borderWidth: 1, borderRadius: 12, paddingHorizontal: 14, minHeight: 48, fontSize: 15 },
-  forgotPassword: { alignSelf: 'flex-end', minHeight: 44, justifyContent: 'center' },
+  linksRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  forgotPassword: { minHeight: 44, justifyContent: 'center' },
   forgotPasswordText: { fontSize: 14, fontWeight: '600' },
-  footer: { padding: 24 },
+  footer: { padding: 24, gap: 10 },
   button: { minHeight: 52, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
   primaryButtonText: { fontSize: 16, fontWeight: '700' },
+  googleButton: {
+    minHeight: 48,
+    borderRadius: 14,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  googleButtonText: { fontSize: 15, fontWeight: '700' },
 });

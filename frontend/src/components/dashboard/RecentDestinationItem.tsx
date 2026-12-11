@@ -14,7 +14,7 @@ export const RecentDestinationItem = ({ location, isLast = false, onPress }: Pro
   const { theme } = useAppTheme();
 
   const handlePress = () => {
-    Analytics.logEvent('Recent_Destination_Selected', { address: location.address });
+    Analytics.logEvent('Recent_Destination_Selected');
     onPress?.();
   };
 
@@ -26,7 +26,7 @@ export const RecentDestinationItem = ({ location, isLast = false, onPress }: Pro
       style={({ pressed }) => [
         styles.container,
         !isLast && { borderBottomWidth: 1, borderBottomColor: theme.colors.border },
-        { opacity: pressed ? 0.75 : 1 },
+        { opacity: pressed ? 0.72 : 1 },
       ]}
     >
       <View style={[styles.iconBadge, { backgroundColor: theme.colors.surfaceSubtle }]}>
@@ -40,14 +40,16 @@ export const RecentDestinationItem = ({ location, isLast = false, onPress }: Pro
           {location.address}
         </Text>
       </View>
+      <Text style={[styles.goLabel, { color: theme.colors.primary }]}>Plan</Text>
     </Pressable>
   );
 };
 
 const styles = StyleSheet.create({
-  container: { flexDirection: 'row', alignItems: 'center', paddingVertical: 14, minHeight: 56 },
-  iconBadge: { width: 36, height: 36, borderRadius: 18, justifyContent: 'center', alignItems: 'center', marginRight: 12 },
-  iconText: { fontSize: 16, fontWeight: '800' },
-  title: { fontSize: 15, fontWeight: '600' },
+  container: { flexDirection: 'row', alignItems: 'center', paddingVertical: 13, minHeight: 56, gap: 10 },
+  iconBadge: { width: 34, height: 34, borderRadius: 10, justifyContent: 'center', alignItems: 'center' },
+  iconText: { fontSize: 15, fontWeight: '800' },
+  title: { fontSize: 15, fontWeight: '700' },
   subtitle: { fontSize: 12, marginTop: 2 },
+  goLabel: { fontSize: 12, fontWeight: '800' },
 });

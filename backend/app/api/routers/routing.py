@@ -1,6 +1,6 @@
 import time
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
@@ -33,11 +33,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/routing", tags=["Routing"])
 
 
+LAGOS_TZ = timezone(timedelta(hours=1))
+
+
 def _parse_departure_time(raw: Optional[str]) -> Optional[datetime]:
     if not raw:
         return None
     try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(LAGOS_TZ)
+        return parsed
     except ValueError:
         return None
 
@@ -62,7 +68,12 @@ def generate_routes(
         return BaseResponse(
             success=False,
             message="No active transit graph is loaded. An administrator must build and activate a graph snapshot.",
-            data=RouteGenerationResponse(journeys=[], data_source="unavailable", graph_snapshot_version=None),
+            data=RouteGenerationResponse(
+                journeys=[],
+                data_source="unavailable",
+                graph_snapshot_version=None,
+                empty_reason="graph_unavailable",
+            ),
         )
 
     graph = provider.get_graph()
@@ -79,16 +90,63 @@ def generate_routes(
         departure_time=dep_dt,
         preferences=request.preferences,
         k=5,
+        origin_name=request.origin_name,
+        destination_name=request.destination_name,
     )
 
     if not candidate_paths:
+        empty_reason = generation_engine.last_empty_reason or "no_connecting_route"
+        window_hint = generation_engine.last_service_window_hint
+        coverage = generation_engine.last_coverage_detail
+        if empty_reason == "no_scheduled_service":
+            window_note = f" (typical corridor hours: {window_hint})" if window_hint else ""
+            msg = (
+                f"No scheduled public transit services are operating between these stops at the requested departure time{window_note}. "
+                "Try choosing an earlier or daytime departure."
+            )
+        elif empty_reason == "no_nearby_transit_stop":
+            missing_side = (coverage or {}).get("missing_side")
+            dest_label = request.destination_name or "your destination"
+            orig_label = request.origin_name or "your starting location"
+            if missing_side == "destination":
+                nearest_name = (coverage or {}).get("destination_nearest_stop")
+                nearest_dist = (coverage or {}).get("destination_nearest_distance_meters")
+                extra = (
+                    f" Nearest covered stop is {nearest_name} ({nearest_dist / 1000.0:.1f} km away)."
+                    if nearest_name and nearest_dist
+                    else ""
+                )
+                msg = (
+                    f"We found {dest_label}, but there isn't a supported nearby transit stop in Rydr's Lagos network yet.{extra}"
+                )
+            elif missing_side == "origin":
+                nearest_name = (coverage or {}).get("origin_nearest_stop")
+                nearest_dist = (coverage or {}).get("origin_nearest_distance_meters")
+                extra = (
+                    f" Nearest covered stop is {nearest_name} ({nearest_dist / 1000.0:.1f} km away)."
+                    if nearest_name and nearest_dist
+                    else ""
+                )
+                msg = (
+                    f"We couldn't find a supported boarding stop near {orig_label}.{extra}"
+                )
+            else:
+                msg = (
+                    "We found both locations, but neither is close enough to a supported boarding or alighting stop in Rydr's current Lagos network."
+                )
+        else:
+            msg = "No connecting public transit route currently exists between these selected locations."
         return BaseResponse(
             success=False,
-            message="No public transit routes were found between these locations for the requested time.",
+            message=msg,
             data=RouteGenerationResponse(
                 journeys=[],
                 data_source="live_graph",
                 graph_snapshot_version=provider.get_active_version(),
+                empty_reason=empty_reason,
+                service_window_hint=window_hint,
+                next_service_departure_time=generation_engine.last_next_service_departure_time,
+                coverage_detail=coverage,
             ),
         )
 
@@ -130,7 +188,12 @@ def reroute_journey(
         return BaseResponse(
             success=False,
             message="No active transit graph is loaded for rerouting.",
-            data=RouteGenerationResponse(journeys=[], data_source="unavailable", graph_snapshot_version=None),
+            data=RouteGenerationResponse(
+                journeys=[],
+                data_source="unavailable",
+                graph_snapshot_version=None,
+                empty_reason="graph_unavailable",
+            ),
         )
 
     graph = provider.get_graph()
@@ -147,16 +210,31 @@ def reroute_journey(
         departure_time=dep_dt,
         preferences=request.preferences,
         k=3,
+        origin_name="Your Current Location",
+        destination_name=request.destination_name,
     )
 
     if not candidate_paths:
+        empty_reason = generation_engine.last_empty_reason or "no_connecting_route"
+        window_hint = generation_engine.last_service_window_hint
+        coverage = generation_engine.last_coverage_detail
+        if empty_reason == "no_scheduled_service":
+            msg = "No scheduled transit services are operating from your current location at this time."
+        elif empty_reason == "no_nearby_transit_stop":
+            msg = "No supported boarding or alighting stop is close enough to reroute from your current position."
+        else:
+            msg = "No alternative connecting routes were found from your current location."
         return BaseResponse(
             success=False,
-            message="No alternative routes found from your current location.",
+            message=msg,
             data=RouteGenerationResponse(
                 journeys=[],
                 data_source="live_graph",
                 graph_snapshot_version=provider.get_active_version(),
+                empty_reason=empty_reason,
+                service_window_hint=window_hint,
+                next_service_departure_time=generation_engine.last_next_service_departure_time,
+                coverage_detail=coverage,
             ),
         )
 

@@ -15,6 +15,7 @@ from app.services.pipeline.adapters import (
 )
 from app.services.pipeline.importer import TransitImporter
 from app.services.pipeline.lagos_corridors import LAGOS_CURATED_BASELINE
+from app.services.pipeline.road_geometry import RoadGeometryEnricher
 from app.services.graph.builder import TransitGraphBuilder
 from app.services.graph.quality import GraphQualityAssessor
 from app.services.routing.graph_provider import get_graph_provider
@@ -106,6 +107,50 @@ def seed_curated_lagos_baseline(auto_build_and_activate: bool = True, db: Sessio
         "success": True,
         "message": "Curated Lagos baseline ingested successfully.",
         "import_report": report,
+        "activated_snapshot_id": snapshot_id,
+    }
+
+
+@router.post("/enrich-geometries")
+def enrich_edge_road_geometries(
+    auto_build_and_activate: bool = True,
+    overwrite_approx: bool = False,
+    max_requests: int = 100,
+    db: Session = Depends(get_db),
+):
+    """
+    One-time / admin-only road-geometry enrichment using HeiGIT OpenRouteService.
+    Caches OSM road-aligned polylines (`osm_road_approx`) into `edges` so runtime
+    routing never makes external API calls, and optionally rebuilds & activates a snapshot.
+    """
+    enricher = RoadGeometryEnricher(db)
+    report = enricher.enrich_active_edges(
+        overwrite_approx=overwrite_approx,
+        max_requests=max(1, min(int(max_requests), 200)),
+    )
+    if not report.get("success"):
+        raise HTTPException(status_code=503, detail=report.get("error", "Road geometry enrichment failed."))
+
+    snapshot_id = None
+    if auto_build_and_activate and report.get("edges_enriched", 0) > 0:
+        builder = TransitGraphBuilder(db)
+        snapshot = builder.build_and_snapshot("rydr_curated_lagos_v1_enriched")
+        snapshot_id = snapshot.id
+
+        G = nx.read_graphml(snapshot.serialized_artifact_path)
+        quality = GraphQualityAssessor.assess_graph(G)
+        if quality["status"] == "INVALID":
+            raise HTTPException(status_code=400, detail=f"Built graph invalid: {quality.get('reason')}")
+
+        db.query(GraphSnapshot).filter(GraphSnapshot.status == "Active").update({"status": "Archived"})
+        snapshot.status = "Active"
+        db.commit()
+        get_graph_provider().load_snapshot(snapshot)
+
+    return {
+        "success": True,
+        "message": "Road geometry enrichment finished.",
+        "enrichment_report": report,
         "activated_snapshot_id": snapshot_id,
     }
 
