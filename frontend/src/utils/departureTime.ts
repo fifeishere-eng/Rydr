@@ -243,7 +243,10 @@ export function classifyEmptyRouteResponse(params: {
   serverMessage?: string | null;
   departureIso?: string | null;
 }): {
-  failureReason: Exclude<RouteFailureReason, 'canceled' | 'network_error'>;
+  failureReason: Exclude<
+    RouteFailureReason,
+    'canceled' | 'network_error' | 'timeout_error' | 'service_unreachable'
+  >;
   message: string;
   serviceWindowHint: string | null;
 } {
@@ -251,10 +254,30 @@ export function classifyEmptyRouteResponse(params: {
 
   if (dataSource === 'unavailable' || emptyReason === 'graph_unavailable') {
     return {
-      failureReason: 'backend_error',
+      failureReason: 'graph_unavailable',
       message:
         serverMessage ||
-        'The Lagos transit routing service is currently unavailable. Please try again shortly.',
+        'Transit routing data is temporarily unavailable. Please try again shortly.',
+      serviceWindowHint: null,
+    };
+  }
+
+  if (emptyReason === 'outside_service_area') {
+    return {
+      failureReason: 'outside_service_area',
+      message:
+        serverMessage ||
+        'This location is outside Lagos State. Rydr currently supports journeys within Lagos State only.',
+      serviceWindowHint: null,
+    };
+  }
+
+  if (emptyReason === 'transit_data_unverified') {
+    return {
+      failureReason: 'transit_data_unverified',
+      message:
+        serverMessage ||
+        'Transit data for this corridor is currently unverified or under review, so Rydr cannot safely recommend a route here yet.',
       serviceWindowHint: null,
     };
   }
@@ -325,11 +348,13 @@ export function classifyRoutingRequestError(error: any): {
   failureReason: RouteFailureReason;
   message: string;
   httpStatus?: number;
+  isOffline?: boolean;
 } {
   if (isAbortOrCancelError(error)) {
     return {
       failureReason: 'canceled',
       message: '',
+      isOffline: false,
     };
   }
 
@@ -345,12 +370,44 @@ export function classifyRoutingRequestError(error: any): {
       failureReason: 'backend_error',
       message: String(serverMsg),
       httpStatus: status,
+      isOffline: false,
     };
   }
 
+  const code = String(error?.code || '');
+  const msg = String(error?.message || '');
+  if (code === 'ECONNABORTED' || code === 'ETIMEDOUT' || /timeout/i.test(msg)) {
+    return {
+      failureReason: 'timeout_error',
+      message: 'The routing request timed out before the server responded. Please try again.',
+      isOffline: false,
+    };
+  }
+
+  if (typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean') {
+    if (navigator.onLine === false) {
+      return {
+        failureReason: 'network_error',
+        message: 'No internet connection. Connect to the internet and try again.',
+        isOffline: true,
+      };
+    }
+    // Browser reports online: ERR_NETWORK without HTTP response typically indicates a CORS-less
+    // gateway error (e.g. 502/504), DNS/TLS failure, or temporary backend outage — not device offline.
+    return {
+      failureReason: 'service_unreachable',
+      message:
+        'The Rydr routing service could not be reached right now due to a temporary server or connection issue. Please try again.',
+      isOffline: false,
+    };
+  }
+
+  // Native / environments where navigator.onLine is unavailable: avoid claiming offline
+  // unconditionally when the failure may be a backend outage, DNS issue, or TLS error.
   return {
-    failureReason: 'network_error',
+    failureReason: 'service_unreachable',
     message:
-      'Unable to reach the Rydr routing service. Please check your internet connection and try again.',
+      'Unable to reach the Rydr routing service right now. Please try again in a moment.',
+    isOffline: false,
   };
 }

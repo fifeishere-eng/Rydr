@@ -272,6 +272,8 @@ export function normalizeSearchResult(raw: any): SearchResult {
     is_transit_stop: isTransitStop,
     bus_stop_id: busStopId,
     isDemoData: Boolean(raw?.isDemoData),
+    service_area_status:
+      typeof raw?.service_area_status === 'string' ? raw.service_area_status : 'valid',
   };
 }
 
@@ -328,16 +330,187 @@ export function formatDistanceMeters(meters: number): string {
   return `${(meters / 1000).toFixed(1)} km`;
 }
 
+export type ApiErrorKind =
+  | 'canceled'
+  | 'device_offline'
+  | 'request_timeout'
+  | 'service_unreachable'
+  | 'gateway_unavailable'
+  | 'server_error'
+  | 'rate_limited'
+  | 'auth_required'
+  | 'client_error';
+
+export interface ClassifiedApiError {
+  kind: ApiErrorKind;
+  isOffline: boolean;
+  httpStatus?: number;
+  retryable: boolean;
+}
+
+/**
+ * Classifies Axios / HTTP / transport failures without automatically blaming the
+ * passenger's internet connection when a backend, gateway, timeout, or CORS error occurs.
+ * Only reports `isOffline: true` when offline state is positively indicated (e.g.
+ * `navigator.onLine === false`) and no HTTP response was received.
+ */
+export function classifyApiRequestError(error: any): ClassifiedApiError {
+  if (!error) {
+    return { kind: 'service_unreachable', isOffline: false, retryable: true };
+  }
+  if (
+    error.code === 'ERR_CANCELED' ||
+    error.name === 'CanceledError' ||
+    error.name === 'AbortError' ||
+    Boolean(error.__CANCEL__)
+  ) {
+    return { kind: 'canceled', isOffline: false, retryable: false };
+  }
+
+  const status = error?.response?.status;
+  if (typeof status === 'number') {
+    if (status === 401 || status === 403) {
+      return { kind: 'auth_required', isOffline: false, httpStatus: status, retryable: false };
+    }
+    if (status === 429) {
+      return { kind: 'rate_limited', isOffline: false, httpStatus: status, retryable: true };
+    }
+    if (status === 502 || status === 503 || status === 504) {
+      return { kind: 'gateway_unavailable', isOffline: false, httpStatus: status, retryable: true };
+    }
+    if (status >= 500) {
+      return { kind: 'server_error', isOffline: false, httpStatus: status, retryable: true };
+    }
+    return { kind: 'client_error', isOffline: false, httpStatus: status, retryable: false };
+  }
+
+  const code = String(error.code || '');
+  const msg = String(error.message || '');
+  if (code === 'ECONNABORTED' || code === 'ETIMEDOUT' || /timeout/i.test(msg)) {
+    return { kind: 'request_timeout', isOffline: false, retryable: true };
+  }
+
+  if (typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean') {
+    if (navigator.onLine === false) {
+      return { kind: 'device_offline', isOffline: true, retryable: true };
+    }
+    // Browser reports online: ERR_NETWORK without HTTP response typically indicates
+    // a backend/CORS/gateway failure or DNS/TLS issue, not an offline device.
+    return { kind: 'service_unreachable', isOffline: false, retryable: true };
+  }
+
+  // Native or environments without navigator.onLine: do NOT automatically label an
+  // unconfirmed transport failure as "No internet connection" when the server may be down.
+  return { kind: 'service_unreachable', isOffline: false, retryable: true };
+}
+
 export function isLikelyNetworkOfflineError(error: any): boolean {
-  if (!error) return false;
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
-  return !error.response && (error.code === 'ERR_NETWORK' || /network/i.test(String(error.message || '')));
+  return classifyApiRequestError(error).isOffline;
+}
+
+export const GPS_ORIGIN_MAX_SNAP_METERS = 150;
+
+function haversineDistanceMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371000;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+}
+
+export interface ResolvedRoutingOrigin {
+  stopId: string | null;
+  name: string;
+  lat: number;
+  lng: number;
+}
+
+/**
+ * Resolves the initial routing origin while preserving real passenger GPS coordinates
+ * whenever the passenger is farther than GPS_ORIGIN_MAX_SNAP_METERS (150m) from a stop,
+ * preventing legacy or coarse stop-snapping from hiding first-mile walking legs.
+ */
+export function resolveInitialOriginForRouting(input: {
+  rawOrigin?: any;
+  originSource?: 'gps' | 'manual' | 'cached' | null;
+  passengerStartCoords?: { latitude: number; longitude: number } | null;
+}): ResolvedRoutingOrigin {
+  const { rawOrigin, originSource, passengerStartCoords } = input;
+  const hasRawCoords =
+    Boolean(rawOrigin) &&
+    typeof rawOrigin?.latitude === 'number' &&
+    Number.isFinite(rawOrigin.latitude) &&
+    typeof rawOrigin?.longitude === 'number' &&
+    Number.isFinite(rawOrigin.longitude);
+  const hasGpsCoords =
+    Boolean(passengerStartCoords) &&
+    typeof passengerStartCoords?.latitude === 'number' &&
+    Number.isFinite(passengerStartCoords.latitude) &&
+    typeof passengerStartCoords?.longitude === 'number' &&
+    Number.isFinite(passengerStartCoords.longitude);
+
+  if (originSource === 'gps' && hasGpsCoords && passengerStartCoords) {
+    const reportedDist =
+      typeof rawOrigin?.distance_to_bus_stop === 'number' &&
+      Number.isFinite(rawOrigin.distance_to_bus_stop)
+        ? rawOrigin.distance_to_bus_stop
+        : hasRawCoords
+          ? haversineDistanceMeters(
+              passengerStartCoords.latitude,
+              passengerStartCoords.longitude,
+              rawOrigin.latitude,
+              rawOrigin.longitude
+            )
+          : Infinity;
+    const isGenuineAtStopSnap =
+      Boolean(rawOrigin?.snapped || rawOrigin?.type === 'Bus Stop') &&
+      Boolean(rawOrigin?.bus_stop_id || rawOrigin?.id) &&
+      reportedDist <= GPS_ORIGIN_MAX_SNAP_METERS;
+
+    if (!isGenuineAtStopSnap) {
+      const displayName =
+        rawOrigin?.snapped && rawOrigin?.name
+          ? `Current location (near ${rawOrigin.name})`
+          : rawOrigin?.name && !/^Location near /i.test(String(rawOrigin.name))
+            ? String(rawOrigin.name)
+            : 'Current location';
+      return {
+        stopId: null,
+        name: displayName,
+        lat: passengerStartCoords.latitude,
+        lng: passengerStartCoords.longitude,
+      };
+    }
+  }
+
+  if (!hasRawCoords) {
+    return {
+      stopId: 'lag-ikeja',
+      name: rawOrigin?.name || 'Ikeja Bus Terminal',
+      lat: 6.6018,
+      lng: 3.3515,
+    };
+  }
+
+  const isStop = Boolean(rawOrigin.snapped || rawOrigin.type === 'Bus Stop');
+  return {
+    stopId: isStop ? rawOrigin.bus_stop_id || rawOrigin.id || null : null,
+    name: rawOrigin.name || 'Starting location',
+    lat: rawOrigin.latitude,
+    lng: rawOrigin.longitude,
+  };
 }
 
 export interface ReverseGeocodeResult {
   location: SearchResult;
   providerStatus: string;
   attribution: string | null;
+  /** Backend-authoritative Lagos service-area verdict (false => cannot be confirmed as a journey endpoint). */
+  inServiceArea: boolean;
+  serviceAreaMessage: string | null;
 }
 
 export async function reverseGeocodeCoordinate(
@@ -360,6 +533,8 @@ export async function reverseGeocodeCoordinate(
         }),
         providerStatus: payload.provider_status || 'ok',
         attribution: payload.attribution || payload.location.attribution || null,
+        inServiceArea: payload.in_service_area !== false,
+        serviceAreaMessage: payload.service_area_message || null,
       };
     }
   } catch (err: any) {
@@ -389,6 +564,8 @@ export async function reverseGeocodeCoordinate(
     }),
     providerStatus: 'unavailable',
     attribution: null,
+    inServiceArea: true,
+    serviceAreaMessage: null,
   };
 }
 
@@ -418,6 +595,10 @@ export interface ResolveAddressOutcome {
   spellingCorrected: boolean | null;
   attribution: string | null;
   offline: boolean;
+  errorKind?: ApiErrorKind;
+  /** Backend-authoritative: valid | outside_service_area | unresolved | invalid_coordinates */
+  serviceAreaStatus: string;
+  serviceAreaMessage: string | null;
 }
 
 export async function resolveTypedAddressQuery(
@@ -441,6 +622,8 @@ export async function resolveTypedAddressQuery(
       spellingCorrected: null,
       attribution: null,
       offline: false,
+      serviceAreaStatus: 'unresolved',
+      serviceAreaMessage: null,
     };
   }
 
@@ -488,28 +671,55 @@ export async function resolveTypedAddressQuery(
         typeof data.spelling_corrected === 'boolean' ? data.spelling_corrected : null,
       attribution: data.attribution || resolved?.attribution || null,
       offline: false,
+      serviceAreaStatus: String(data.service_area_status || (resolved ? 'valid' : 'unresolved')),
+      serviceAreaMessage: data.service_area_message || null,
     };
   } catch (err: any) {
-    if (err?.name === 'AbortError' || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
+    const classified = classifyApiRequestError(err);
+    if (classified.kind === 'canceled') {
       throw err;
     }
-    const offline = isLikelyNetworkOfflineError(err);
+    let providerStatus = 'unavailable';
+    let resolutionNote =
+      'Address resolution service is temporarily unavailable. Try again or pick a location on the map.';
+    if (classified.kind === 'device_offline') {
+      providerStatus = 'offline';
+      resolutionNote =
+        'No internet connection. Connect to resolve this address or drop a pin on the map.';
+    } else if (classified.kind === 'rate_limited') {
+      providerStatus = 'rate_limited';
+      resolutionNote =
+        'Too many address lookups right now. Wait a moment and try again, or pick a location on the map.';
+    } else if (classified.kind === 'request_timeout') {
+      resolutionNote =
+        'Address resolution timed out before the server responded. Try again or drop a pin on the map.';
+    } else if (classified.kind === 'server_error' || classified.kind === 'gateway_unavailable') {
+      resolutionNote =
+        'Rydr hit a temporary server error while resolving this address. Try again or pick a location on the map.';
+    } else if (classified.kind === 'service_unreachable') {
+      resolutionNote =
+        'Could not reach the Rydr address service right now. Try again shortly or pick a location on the map.';
+    } else if (classified.kind === 'client_error') {
+      resolutionNote =
+        'Could not process that address query. Try entering the street and area, or pick a location on the map.';
+    }
     return {
       resolved: null,
       alternatives: [],
       nearbyStops: [],
       provider: 'unavailable',
-      providerStatus: offline ? 'offline' : 'unavailable',
+      providerStatus,
       providerMessage: null,
-      resolutionNote: offline
-        ? 'No internet connection. Connect to resolve this address or drop a pin on the map.'
-        : 'Address resolution service is temporarily unavailable. Pick a location on the map.',
+      resolutionNote,
       matchedQuery: null,
       housenumberRequested: null,
       housenumberMatched: null,
       spellingCorrected: null,
       attribution: null,
-      offline,
+      offline: classified.isOffline,
+      errorKind: classified.kind,
+      serviceAreaStatus: 'unresolved',
+      serviceAreaMessage: null,
     };
   }
 }

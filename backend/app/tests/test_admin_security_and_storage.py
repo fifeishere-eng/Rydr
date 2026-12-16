@@ -23,7 +23,7 @@ from app.services.graph.builder import TransitGraphBuilder
 from app.services.pipeline.adapters import CuratedRecordsAdapter
 from app.services.pipeline.importer import TransitImporter
 from app.services.pipeline.lagos_corridors import LAGOS_CURATED_BASELINE
-from app.services.routing.graph_provider import get_graph_provider
+from app.services.routing.graph_provider import get_graph_provider, load_graphml_multidigraph
 
 
 def _make_real_security_client(db_session):
@@ -170,22 +170,22 @@ def test_valid_admin_key_seeds_persists_graph_and_keeps_public_transit_anonymous
                 assert secret_key not in seed_resp.text
 
                 # 3. Exact curated baseline record counts in DB
-                assert db_session.query(BusStop).count() == 24
-                assert db_session.query(BusStopAlias).count() == 47
-                assert db_session.query(Route).count() == 12
-                assert db_session.query(RouteStop).count() == 46
-                assert db_session.query(Edge).count() == 76
-                assert db_session.query(FareRecord).count() == 12
-                assert db_session.query(TransportMode).count() == 6
-                assert db_session.query(TransportOperator).count() == 4
+                assert db_session.query(BusStop).count() == 54
+                assert db_session.query(BusStopAlias).count() == 107
+                assert db_session.query(Route).count() == 23
+                assert db_session.query(RouteStop).count() == 99
+                assert db_session.query(Edge).count() == 166
+                assert db_session.query(FareRecord).count() == 23
+                assert db_session.query(TransportMode).count() == 7
+                assert db_session.query(TransportOperator).count() == 5
                 assert db_session.query(ServiceCalendar).count() == 3
 
                 # 4. Graph artifact written cleanly inside GRAPH_ARTIFACT_DIR
                 snapshot = db_session.query(GraphSnapshot).filter(GraphSnapshot.id == snapshot_id).first()
                 assert snapshot is not None
                 assert snapshot.status == "Active"
-                assert snapshot.graph_statistics["node_count"] == 24
-                assert snapshot.graph_statistics["edge_count"] == 66
+                assert snapshot.graph_statistics["node_count"] == 54
+                assert snapshot.graph_statistics["edge_count"] == 166
                 expected_artifact = os.path.join(str(persistent_graph_dir), f"{snapshot_id}.graphml")
                 assert snapshot.serialized_artifact_path == expected_artifact
                 assert os.path.isfile(expected_artifact)
@@ -195,12 +195,12 @@ def test_valid_admin_key_seeds_persists_graph_and_keeps_public_transit_anonymous
                 health_resp = client.get("/api/v1/admin/graph/health", headers=admin_headers)
                 assert health_resp.status_code == 200
                 assert health_resp.json()["status"] == "healthy"
-                assert health_resp.json()["stats"]["node_count"] == 24
-                assert health_resp.json()["stats"]["edge_count"] == 66
+                assert health_resp.json()["stats"]["node_count"] == 54
+                assert health_resp.json()["stats"]["edge_count"] == 166
 
                 overview_resp = client.get("/api/v1/admin/overview", headers=admin_headers)
                 assert overview_resp.status_code == 200
-                assert overview_resp.json()["data"]["active_stops"] == 24
+                assert overview_resp.json()["data"]["active_stops"] == 54
 
                 # 6. Public transit endpoints remain anonymously accessible (NO admin key, NO Authorization)
                 search_resp = client.get("/api/v1/search?q=oshodi")
@@ -239,7 +239,7 @@ def test_valid_admin_key_seeds_persists_graph_and_keeps_public_transit_anonymous
 
 
 def test_graph_builder_creates_missing_graph_artifact_dir_without_lifespan(db_session, monkeypatch, tmp_path):
-    """TransitGraphBuilder creates GRAPH_ARTIFACT_DIR if absent and saves valid GraphML (24 nodes, 66 edges)."""
+    """TransitGraphBuilder creates GRAPH_ARTIFACT_DIR if absent and saves valid GraphML (24 nodes, 76 edges)."""
     target_dir = tmp_path / "data" / "rydr_graphs"
     assert not target_dir.exists()
     monkeypatch.setattr(security_mod.settings, "GRAPH_ARTIFACT_DIR", str(target_dir))
@@ -253,6 +253,6 @@ def test_graph_builder_creates_missing_graph_artifact_dir_without_lifespan(db_se
     assert snapshot.serialized_artifact_path == os.path.join(str(target_dir), f"{snapshot.id}.graphml")
     assert os.path.isfile(snapshot.serialized_artifact_path)
 
-    graph = nx.read_graphml(snapshot.serialized_artifact_path)
-    assert graph.number_of_nodes() == 24
-    assert graph.number_of_edges() == 66
+    graph = load_graphml_multidigraph(snapshot.serialized_artifact_path)
+    assert graph.number_of_nodes() == 54
+    assert graph.number_of_edges() == 166

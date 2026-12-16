@@ -30,8 +30,8 @@ EXTERNAL_PROVIDER_CATALOG: List[Dict[str, Any]] = [
         "url": "https://www.openstreetmap.org",
         "coverage_area": "Lagos State (major BRT lanes, terminals, partial bus stops)",
         "refresh_policy": "weekly_extract",
-        "status": "ready_adapter_offline",
-        "notes": "Requires ODbL attribution and share-alike for derivative databases. Incomplete for informal Danfo/Keke schedules and fares.",
+        "status": "ready",
+        "notes": "Requires ODbL attribution and share-alike for derivative databases. OSMLagosTransitAdapter ingests Overpass/GeoJSON strictly as unverified (never marked verified).",
     },
     {
         "code": "lagos_ferries_gtfs",
@@ -459,6 +459,173 @@ class GTFSAdapter(BaseImportAdapter):
         return payload
 
 
+class OSMLagosTransitAdapter(BaseImportAdapter):
+    """
+    Parses OpenStreetMap Lagos public transport extracts (Overpass API JSON `elements`
+    or GeoJSON `FeatureCollection`). All OSM-derived stops, routes, and edges are tagged
+    strictly as `unverified` (never `verified`) with `model_estimate` fares.
+    """
+
+    import_method = "osm"
+
+    OSM_ROUTE_MODE_MAP = {
+        "bus": "bus",
+        "brt": "brt",
+        "share_taxi": "danfo",
+        "minibus": "danfo",
+        "ferry": "ferry",
+        "shuttle": "shuttle",
+    }
+
+    @staticmethod
+    def _classify_osm_mode(tags: Dict[str, Any]) -> str:
+        name_blob = f"{tags.get('name', '')} {tags.get('network', '')} {tags.get('operator', '')}".lower()
+        if "brt" in name_blob or "lamata" in name_blob:
+            return "brt"
+        if "keke" in name_blob or "tricycle" in name_blob:
+            return "keke"
+        if "danfo" in name_blob:
+            return "danfo"
+        if "shuttle" in name_blob:
+            return "shuttle"
+        raw_route = str(tags.get("route") or tags.get("route_master") or "bus").strip().lower()
+        return OSMLagosTransitAdapter.OSM_ROUTE_MODE_MAP.get(raw_route, "bus")
+
+    def parse(self, file_content: Union[str, bytes, Dict[str, str]]) -> Dict[str, List[Dict[str, Any]]]:
+        if isinstance(file_content, bytes):
+            file_content = file_content.decode("utf-8")
+        data = json.loads(file_content) if isinstance(file_content, str) else file_content
+        payload = _empty_payload()
+
+        if isinstance(data, dict) and data.get("type") == "FeatureCollection":
+            for idx, feat in enumerate(data.get("features", [])):
+                geom = feat.get("geometry") or {}
+                props = feat.get("properties") or {}
+                if geom.get("type") != "Point":
+                    continue
+                coords = geom.get("coordinates") or []
+                if len(coords) < 2:
+                    continue
+                name = str(props.get("name") or props.get("ref") or "").strip()
+                if not name:
+                    continue
+                osm_id = str(props.get("@id") or props.get("id") or f"osm-node-{idx}")
+                stop_type = "terminal" if props.get("amenity") == "bus_station" else "stop"
+                payload["stops"].append(
+                    {
+                        "id": f"osm-{osm_id}",
+                        "name": name,
+                        "lat": float(coords[1]),
+                        "lng": float(coords[0]),
+                        "administrative_area": props.get("addr:suburb") or props.get("is_in:city") or None,
+                        "city": "Lagos",
+                        "stop_type": stop_type,
+                        "verification_status": "unverified",
+                        "confidence_score": 0.55,
+                    }
+                )
+            return payload
+
+        elements = data.get("elements", []) if isinstance(data, dict) else []
+        nodes_by_ref: Dict[str, Dict[str, Any]] = {}
+        for el in elements:
+            if el.get("type") == "node" and el.get("lat") is not None and el.get("lon") is not None:
+                tags = el.get("tags") or {}
+                sid = f"osm-node-{el['id']}"
+                name = str(tags.get("name") or "").strip()
+                nodes_by_ref[str(el["id"])] = {"sid": sid, "name": name, "lat": float(el["lat"]), "lon": float(el["lon"])}
+                is_stop = (
+                    tags.get("highway") == "bus_stop"
+                    or tags.get("public_transport") in ("platform", "stop_position", "station")
+                    or tags.get("amenity") in ("bus_station", "ferry_terminal")
+                )
+                if name and is_stop:
+                    stop_type = "terminal" if tags.get("amenity") in ("bus_station", "ferry_terminal") else "stop"
+                    payload["stops"].append(
+                        {
+                            "id": sid,
+                            "name": name,
+                            "lat": float(el["lat"]),
+                            "lng": float(el["lon"]),
+                            "administrative_area": tags.get("addr:suburb") or tags.get("is_in") or None,
+                            "city": "Lagos",
+                            "stop_type": stop_type,
+                            "verification_status": "unverified",
+                            "confidence_score": 0.55,
+                        }
+                    )
+
+        seen_stop_ids = {s["id"] for s in payload["stops"]}
+        for el in elements:
+            if el.get("type") != "relation":
+                continue
+            tags = el.get("tags") or {}
+            if tags.get("type") != "route":
+                continue
+            rid = f"osm-route-{el['id']}"
+            rname = str(tags.get("name") or tags.get("ref") or f"OSM Route {el['id']}").strip()
+            mode = self._classify_osm_mode(tags)
+            payload["routes"].append(
+                {
+                    "id": rid,
+                    "code": str(tags.get("ref") or rid),
+                    "name": rname,
+                    "transport_type": mode,
+                    "city": "Lagos",
+                    "verification_status": "unverified",
+                    "confidence_score": 0.55,
+                }
+            )
+            member_stop_ids: List[str] = []
+            for m in el.get("members", []):
+                if m.get("type") != "node":
+                    continue
+                ref_id = str(m.get("ref"))
+                node_info = nodes_by_ref.get(ref_id)
+                if not node_info:
+                    continue
+                sid = node_info["sid"]
+                if sid not in seen_stop_ids and node_info["name"]:
+                    seen_stop_ids.add(sid)
+                    payload["stops"].append(
+                        {
+                            "id": sid,
+                            "name": node_info["name"],
+                            "lat": node_info["lat"],
+                            "lng": node_info["lon"],
+                            "city": "Lagos",
+                            "stop_type": "stop",
+                            "verification_status": "unverified",
+                            "confidence_score": 0.55,
+                        }
+                    )
+                if sid in seen_stop_ids:
+                    member_stop_ids.append(sid)
+
+            for seq, sid in enumerate(member_stop_ids, start=1):
+                payload["route_stops"].append({"route_id": rid, "bus_stop_id": sid, "stop_sequence": seq})
+
+            for u_id, v_id in zip(member_stop_ids[:-1], member_stop_ids[1:]):
+                if u_id == v_id:
+                    continue
+                payload["edges"].append(
+                    {
+                        "origin_stop_id": u_id,
+                        "dest_stop_id": v_id,
+                        "route_id": rid,
+                        "transport_type": mode,
+                        "distance_meters": 0.0,
+                        "base_duration": 360.0,
+                        "base_cost": None,
+                        "fare_type": "model_estimate",
+                        "verification_status": "unverified",
+                        "confidence_score": 0.55,
+                    }
+                )
+
+        return payload
+
+
 class CuratedRecordsAdapter(BaseImportAdapter):
     """
     Parses Rydr curated corridor definitions (where each corridor specifies an ordered stop sequence
@@ -577,4 +744,28 @@ class CuratedRecordsAdapter(BaseImportAdapter):
                     }
                 )
 
+        return payload
+
+
+class CommunityFeedAdapter(CuratedRecordsAdapter):
+    """
+    Ingests passenger- or union-submitted local feeders (Keke, Danfo, Estate Shuttle).
+    Strictly downgrades any self-asserted `verified` / `provider_supplied` status to
+    `community_submitted` and caps confidence at 0.70 so unverified community data
+    is NEVER presented as verified service data.
+    """
+
+    import_method = "community"
+
+    def parse(self, file_content: Union[str, bytes, Dict[str, str]]) -> Dict[str, List[Dict[str, Any]]]:
+        payload = super().parse(file_content)
+        for entity_key in ("stops", "routes", "edges"):
+            sanitized = []
+            for rec in payload.get(entity_key, []):
+                copy_rec = dict(rec)
+                copy_rec["verification_status"] = "community_submitted"
+                raw_conf = float(copy_rec.get("confidence_score", 0.65) or 0.65)
+                copy_rec["confidence_score"] = min(0.70, max(0.30, raw_conf))
+                sanitized.append(copy_rec)
+            payload[entity_key] = sanitized
         return payload

@@ -80,6 +80,15 @@ export const MODE_MAP_STYLES: Record<string, ModeMapStyle> = {
     short: 'Ferry',
     isWalk: false,
   },
+  shuttle: {
+    color: '#7C3AED',
+    casingColorLight: '#FFFFFF',
+    casingColorDark: '#FFFFFF',
+    width: 5,
+    label: 'Shuttle',
+    short: 'Shuttle',
+    isWalk: false,
+  },
   walk: {
     color: '#4338CA',
     casingColorLight: '#FFFFFF',

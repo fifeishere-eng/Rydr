@@ -6,7 +6,10 @@ from app.services.search.geocoding import (
     LAGOS_CENTER_LAT,
     LAGOS_CENTER_LNG,
     _haversine_meters,
+    _is_locality_only_query,
+    _strip_geographic_tails,
     normalize_spelling_variations,
+    parse_address_query,
 )
 
 
@@ -41,6 +44,9 @@ class RankingContext:
     ):
         self.raw_query = (raw_query or "").lower().strip()
         self.normalized_query = _normalize_lagos_text(self.raw_query)
+        stripped_q = _strip_geographic_tails(self.raw_query)
+        self.primary_segment = _normalize_lagos_text(stripped_q.split(",")[0].strip()) if stripped_q else self.normalized_query
+        self.is_locality_only = _is_locality_only_query(parse_address_query(self.raw_query))
         self.tokens = [t for t in re.split(r"[\s,]+", self.normalized_query) if t]
         self.requested_housenumber = _extract_leading_housenumber(self.raw_query)
         self.has_house_number = self.requested_housenumber is not None
@@ -66,6 +72,8 @@ class RankingEngine:
             # 1. Text match relevance
             if context.normalized_query == name_lower or context.raw_query == name_lower:
                 score += 110.0
+            elif context.primary_segment and name_lower == context.primary_segment:
+                score += 85.0
             elif name_lower.startswith(context.normalized_query) or name_lower.startswith(context.raw_query):
                 score += 65.0
             elif context.normalized_query and context.normalized_query in name_lower:
@@ -118,8 +126,17 @@ class RankingEngine:
                 score += 6.0
 
             # 4. Precision bonus (prefer entrances/buildings/stops/streets over vague area centroids,
-            #    except when a house number was requested and didn't match so street stays ahead of unrelated POIs)
-            if candidate.precision == "entrance":
+            #    except for pure locality/neighbourhood queries or house-number misses)
+            if context.is_locality_only and not candidate.is_transit_stop:
+                if candidate.precision == "neighbourhood":
+                    score += 16.0
+                elif candidate.precision == "area_centroid":
+                    score += 8.0
+                elif candidate.precision == "street":
+                    score += 6.0
+                elif candidate.precision == "building":
+                    score += 1.0
+            elif candidate.precision == "entrance":
                 score += 12.0
             elif candidate.precision == "building":
                 score += 10.0 if (not context.has_house_number or housenumber_matched) else 1.0

@@ -1,24 +1,26 @@
 import datetime
 import networkx as nx
 from collections import Counter
-from typing import Dict, Any
+from typing import Dict, Any, Union
 from sqlalchemy.orm import Session
 from app.models.transit import BusStop, Route, Edge, FareRecord, DataSource, IngestionJob
 from app.services.location_service import extract_coords
+from app.services.routing.graph_provider import ensure_multidigraph
 
 
 class GraphQualityAssessor:
     @staticmethod
-    def assess_graph(graph: nx.DiGraph) -> Dict[str, Any]:
+    def assess_graph(graph: Union[nx.DiGraph, nx.MultiDiGraph]) -> Dict[str, Any]:
         """Calculates topological quality metrics for a compiled NetworkX routing graph."""
-        if graph.number_of_nodes() == 0:
+        multigraph = ensure_multidigraph(graph)
+        if multigraph.number_of_nodes() == 0:
             return {"status": "INVALID", "reason": "Empty graph", "components": 0, "isolated_node_count": 0, "density": 0.0}
 
-        components = nx.number_weakly_connected_components(graph)
-        isolated_nodes = list(nx.isolates(graph))
+        components = nx.number_weakly_connected_components(multigraph)
+        isolated_nodes = list(nx.isolates(multigraph))
 
         has_negative = False
-        for _, _, data in graph.edges(data=True):
+        for _, _, _, data in multigraph.edges(keys=True, data=True):
             if float(data.get("weight", 0.0)) < 0:
                 has_negative = True
                 break
@@ -35,11 +37,11 @@ class GraphQualityAssessor:
         return {
             "status": status,
             "reason": reason,
-            "node_count": graph.number_of_nodes(),
-            "edge_count": graph.number_of_edges(),
+            "node_count": multigraph.number_of_nodes(),
+            "edge_count": multigraph.number_of_edges(),
             "components": components,
             "isolated_node_count": len(isolated_nodes),
-            "density": round(nx.density(graph), 6) if graph.number_of_nodes() > 1 else 0.0,
+            "density": round(nx.density(multigraph), 6) if multigraph.number_of_nodes() > 1 else 0.0,
         }
 
     @staticmethod

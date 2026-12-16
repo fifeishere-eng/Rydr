@@ -1,6 +1,6 @@
 import React from 'react';
 import { View, Text, StyleSheet, Pressable } from 'react-native';
-import { RouteCardViewModel } from '../../viewmodels/RouteCardViewModel';
+import { RouteCardViewModel, getVerificationDisplay } from '../../viewmodels/RouteCardViewModel';
 import { useAppTheme } from '../ThemeProvider';
 import { MODE_COLORS } from '../../constants/theme';
 import { getLegGeometrySource, getTransferNumberForLeg } from '../map/mapTypes';
@@ -44,6 +44,15 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
         ? 'Provider est.'
         : 'Est. fare';
 
+  const verificationDisplay = getVerificationDisplay(viewModel.verificationStatus);
+  const verificationBg = verificationDisplay.isVerified
+    ? theme.colors.success
+    : verificationDisplay.status === 'provider_supplied'
+      ? theme.colors.primary
+      : verificationDisplay.status === 'community_submitted' || verificationDisplay.status === 'unverified'
+        ? theme.colors.warning
+        : theme.colors.textSecondary;
+
   return (
     <Pressable
       onPress={() => onSelect(viewModel.id)}
@@ -76,6 +85,12 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
               {confidencePercent}% confidence
             </Text>
           </View>
+          <View style={[styles.confBadge, { backgroundColor: theme.colors.surfaceSubtle }]}>
+            <View style={[styles.confDot, { backgroundColor: verificationBg }]} />
+            <Text style={[styles.confText, { color: theme.colors.textSecondary }]}>
+              {verificationDisplay.label}
+            </Text>
+          </View>
         </View>
       </View>
 
@@ -85,7 +100,16 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
           <View style={styles.modeChipsRow}>
             {viewModel.legs.map((leg, i) => {
               const m = MODE_COLORS[leg.mode.toLowerCase()] || MODE_COLORS.bus;
-              return (
+              const verificationDisplay = getVerificationDisplay(viewModel.verificationStatus);
+  const verificationBg = verificationDisplay.isVerified
+    ? theme.colors.success
+    : verificationDisplay.status === 'provider_supplied'
+      ? theme.colors.primary
+      : verificationDisplay.status === 'community_submitted' || verificationDisplay.status === 'unverified'
+        ? theme.colors.warning
+        : theme.colors.textSecondary;
+
+  return (
                 <React.Fragment key={i}>
                   <View style={[styles.modeChip, { backgroundColor: m.bg }]}>
                     <Text style={[styles.modeChipText, { color: m.fg }]}>{m.short}</Text>
@@ -132,7 +156,16 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
       <View style={[styles.timelineBar, { backgroundColor: theme.colors.surfaceSubtle }]}>
         {viewModel.timeline.map((segment, index) => {
           const m = MODE_COLORS[segment.mode.toLowerCase()] || MODE_COLORS.bus;
-          return (
+          const verificationDisplay = getVerificationDisplay(viewModel.verificationStatus);
+  const verificationBg = verificationDisplay.isVerified
+    ? theme.colors.success
+    : verificationDisplay.status === 'provider_supplied'
+      ? theme.colors.primary
+      : verificationDisplay.status === 'community_submitted' || verificationDisplay.status === 'unverified'
+        ? theme.colors.warning
+        : theme.colors.textSecondary;
+
+  return (
             <View
               key={index}
               style={{
@@ -162,8 +195,20 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
             const isTransfer = idx > 0 && !isWalk;
             const transferNumber = getTransferNumberForLeg(viewModel.legs, idx);
             const geomSource = getLegGeometrySource(leg);
+            const legVerification = getVerificationDisplay(leg.verification_status || viewModel.verificationStatus);
+            const transferTip = leg.transfer_tip || leg.interchange_hub?.transfer_tip;
+            const safetyLandmark = leg.interchange_hub?.safety_landmark;
 
-            return (
+            const verificationDisplay = getVerificationDisplay(viewModel.verificationStatus);
+  const verificationBg = verificationDisplay.isVerified
+    ? theme.colors.success
+    : verificationDisplay.status === 'provider_supplied'
+      ? theme.colors.primary
+      : verificationDisplay.status === 'community_submitted' || verificationDisplay.status === 'unverified'
+        ? theme.colors.warning
+        : theme.colors.textSecondary;
+
+  return (
               <View key={idx}>
                 <View style={styles.stepRow}>
                   <View style={styles.nodeCol}>
@@ -232,16 +277,23 @@ export const RouteCard: React.FC<RouteCardProps> = ({ viewModel, isSelected, onS
                         ) : null}
                         {!isWalk && (
                           <Text style={[styles.geomBadgeText, { color: theme.colors.textMuted }]}>
-                            {geomSource === 'verified_transit_path'
-                              ? 'Verified transit route'
-                              : geomSource === 'osm_road_approx'
-                                ? 'Approx. road path'
-                                : geomSource === 'mixed'
-                                  ? 'Partial road approx.'
-                                  : 'Stop order only (approx.)'}
+                            {`${legVerification.label} · ${
+                              geomSource === 'verified_transit_path'
+                                ? 'Mapped corridor path'
+                                : geomSource === 'osm_road_approx'
+                                  ? 'Approx. road path'
+                                  : geomSource === 'mixed'
+                                    ? 'Partial road approx.'
+                                    : 'Stop order only'
+                            }`}
                           </Text>
                         )}
                       </View>
+                      {(transferTip || safetyLandmark) ? (
+                        <Text style={[styles.transferCueText, { color: theme.colors.textSecondary }]}>
+                          {transferTip || `Hub cue: ${safetyLandmark}`}
+                        </Text>
+                      ) : null}
                     </View>
                   </View>
                 </View>
@@ -344,6 +396,7 @@ const styles = StyleSheet.create({
   legMetaRow: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', gap: 6, marginTop: 2 },
   operatorText: { fontSize: 11, fontWeight: '500' },
   geomBadgeText: { fontSize: 10, fontWeight: '700' },
+  transferCueText: { fontSize: 11, lineHeight: 16, marginTop: 4, fontWeight: '500' },
   destCaption: { fontSize: 12, fontWeight: '700', marginTop: 2 },
   expiredText: { fontSize: 12, fontWeight: '600', marginTop: 10, textAlign: 'center' },
 });

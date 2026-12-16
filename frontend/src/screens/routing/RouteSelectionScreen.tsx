@@ -32,6 +32,7 @@ import type { SearchResult } from '../../store/useSearchStore';
 import { usePlannerStore } from '../../store/usePlannerStore';
 import {
   normalizeSearchResult,
+  resolveInitialOriginForRouting,
   searchResultToPlannerLocation,
 } from '../../utils/locationSearch';
 import {
@@ -46,6 +47,7 @@ import { useAppTheme } from '../../components/ThemeProvider';
 import { useAppViewport } from '../../components/layout/AppViewport';
 import {
   buildRouteRequestKey,
+  classifyRoutingRequestError,
   computeNextServiceWindow,
   formatDepartureChipLabel,
   formatDepartureSummary,
@@ -69,18 +71,15 @@ export const RouteSelectionScreen: React.FC = () => {
   const originSource: 'gps' | 'manual' | 'cached' | null = route?.params?.originSource ?? null;
   const passengerStartCoords: { latitude: number; longitude: number } | null =
     route?.params?.passengerStartCoords ?? null;
-  const hasRawOriginCoords =
-    Boolean(rawOrigin) &&
-    typeof rawOrigin?.latitude === 'number' &&
-    typeof rawOrigin?.longitude === 'number';
-  const initialOriginStopId: string | null = hasRawOriginCoords
-    ? rawOrigin.snapped || rawOrigin.type === 'Bus Stop'
-      ? rawOrigin.bus_stop_id || rawOrigin.id || null
-      : null
-    : 'lag-ikeja';
-  const initialOriginName: string = rawOrigin?.name || 'Ikeja Bus Terminal';
-  const initialOriginLat: number = hasRawOriginCoords ? rawOrigin.latitude : 6.6018;
-  const initialOriginLng: number = hasRawOriginCoords ? rawOrigin.longitude : 3.3515;
+  const resolvedInitialOrigin = resolveInitialOriginForRouting({
+    rawOrigin,
+    originSource,
+    passengerStartCoords,
+  });
+  const initialOriginStopId: string | null = resolvedInitialOrigin.stopId;
+  const initialOriginName: string = resolvedInitialOrigin.name;
+  const initialOriginLat: number = resolvedInitialOrigin.lat;
+  const initialOriginLng: number = resolvedInitialOrigin.lng;
 
   const hasDestCoords =
     typeof route?.params?.destinationLat === 'number' &&
@@ -417,7 +416,9 @@ export const RouteSelectionScreen: React.FC = () => {
           if (
             result.failureReason === 'no_scheduled_service' ||
             result.failureReason === 'no_nearby_transit_stop' ||
-            result.failureReason === 'no_connecting_route'
+            result.failureReason === 'no_connecting_route' ||
+            result.failureReason === 'transit_data_unverified' ||
+            result.failureReason === 'outside_service_area'
           ) {
             lastCompletedKeyRef.current = effectiveKey;
           } else {
@@ -432,7 +433,10 @@ export const RouteSelectionScreen: React.FC = () => {
             result.errorMessage || 'No public transit routes were found for this trip.'
           );
           setUiState(
-            result.failureReason === 'backend_error' ||
+            result.failureReason === 'graph_unavailable' ||
+              result.failureReason === 'backend_error' ||
+              result.failureReason === 'timeout_error' ||
+              result.failureReason === 'service_unreachable' ||
               result.failureReason === 'network_error' ||
               result.dataSource === 'unavailable'
               ? 'ERROR'
@@ -456,12 +460,16 @@ export const RouteSelectionScreen: React.FC = () => {
 
         mapRef.current?.renderJourneys(result.journeys);
         mapRef.current?.highlightJourney(firstId);
-      } catch {
+      } catch (err: any) {
         if (seq !== requestSeqRef.current) return;
         inFlightKeyRef.current = null;
         lastCompletedKeyRef.current = null;
-        setFailureReason('network_error');
-        setErrorMsg('An unexpected error occurred while searching for routes.');
+        const classified = classifyRoutingRequestError(err);
+        if (classified.failureReason === 'canceled') return;
+        setFailureReason(classified.failureReason);
+        setErrorMsg(
+          classified.message || 'An unexpected error occurred while searching for routes.'
+        );
         setUiState('ERROR');
       }
     },
@@ -693,12 +701,22 @@ export const RouteSelectionScreen: React.FC = () => {
         return nextServiceWindow.isTomorrow
           ? 'No more scheduled trips today'
           : 'No scheduled trips right now';
+      case 'outside_service_area':
+        return 'Outside Lagos Service Area';
       case 'no_nearby_transit_stop':
         return 'Outside Current Transit Coverage';
       case 'no_connecting_route':
         return 'No Connecting Route';
+      case 'transit_data_unverified':
+        return 'Unverified Corridor Data';
+      case 'graph_unavailable':
+        return 'Transit Data Unavailable';
       case 'network_error':
         return 'No Internet Connection';
+      case 'timeout_error':
+        return 'Routing Request Timed Out';
+      case 'service_unreachable':
+        return 'Routing Service Unreachable';
       case 'backend_error':
         return 'Routing Service Error';
       default:
@@ -1066,7 +1084,9 @@ export const RouteSelectionScreen: React.FC = () => {
                     </TouchableOpacity>
                   </View>
                 ) : failureReason === 'no_connecting_route' ||
-                  failureReason === 'no_nearby_transit_stop' ? (
+                  failureReason === 'no_nearby_transit_stop' ||
+                  failureReason === 'transit_data_unverified' ||
+                  failureReason === 'outside_service_area' ? (
                   <View style={styles.actionButtonsRow}>
                     <TouchableOpacity
                       style={[styles.retryBtn, { backgroundColor: theme.colors.primary }]}

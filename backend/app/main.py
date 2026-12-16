@@ -8,7 +8,12 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.exceptions import BusRideException, busride_exception_handler, general_exception_handler
+from app.core.exceptions import (
+    BusRideException,
+    build_redacted_internal_error_response,
+    busride_exception_handler,
+    general_exception_handler,
+)
 from app.core.logging import logger, setup_logging
 from app.core.security import FIREBASE_AVAILABLE
 from app.schemas.response import BaseResponse
@@ -50,9 +55,49 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+class _CORSafeExceptionMiddleware:
+    """
+    ASGI middleware registered INSIDE CORSMiddleware so unhandled exceptions become
+    redacted HTTP 500 JSON responses BEFORE exiting CORSMiddleware.
+    Without this, Starlette's outer ServerErrorMiddleware handles 500s outside
+    CORSMiddleware, stripping Access-Control-Allow-Origin and making browsers
+    surface server errors as opaque ERR_NETWORK failures.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def send_wrapper(message):
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception as exc:
+            if response_started:
+                raise
+            method = scope.get("method", "HTTP")
+            path = scope.get("path", "")
+            response = build_redacted_internal_error_response(method, path, exc)
+            await response(scope, receive, send)
+
+
 # Exception Handlers
 app.add_exception_handler(BusRideException, busride_exception_handler)
 app.add_exception_handler(Exception, general_exception_handler)
+
+# Middleware execution order (last added = outermost):
+# CORSMiddleware -> _CORSafeExceptionMiddleware -> ExceptionMiddleware -> Routes
+app.add_middleware(_CORSafeExceptionMiddleware)
 
 # Production-safe CORS: never combine wildcard '*' with allow_credentials=True
 _cors_origins = settings.cors_origin_list

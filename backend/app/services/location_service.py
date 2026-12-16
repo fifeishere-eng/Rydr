@@ -8,6 +8,13 @@ from app.models.transit import BusStop, Edge
 from app.schemas.location import NearbyStopObject, OriginObject
 from app.services.routing.estimators import ETAEstimator
 from app.core.config import settings
+from app.core.exceptions import BusRideException
+from app.services.service_area import (
+    STATUS_INVALID_COORDINATES,
+    STATUS_OUTSIDE_SERVICE_AREA,
+    STATUS_VALID,
+    validate_service_area_point,
+)
 
 
 class _PostgresGeography(UserDefinedType):
@@ -119,13 +126,31 @@ class LocationService:
         estimated walk time, supported transport modes, and verified route connectivity.
         Never fabricates live vehicle arrival times.
         """
+        validation = validate_service_area_point(lat, lng)
+        if validation.status == STATUS_INVALID_COORDINATES:
+            raise BusRideException(
+                validation.message,
+                status_code=422,
+                details=validation.to_dict(),
+            )
+        if validation.status == STATUS_OUTSIDE_SERVICE_AREA:
+            return []
+
         matches = self._find_nearest_stops(lat, lng, limit=limit, max_distance_meters=radius_meters)
         if not matches or self.db is None:
             return []
 
         stop_ids = [stop.id for stop, _, _, _ in matches]
-        edges = (
-            self.db.query(Edge)
+        # Select only the columns required for mode/route connectivity metadata so
+        # passenger lookup endpoints remain fast and decoupled from optional edge
+        # geometry columns (e.g. geometry_polyline / geometry_source).
+        edge_rows = (
+            self.db.query(
+                Edge.origin_stop_id,
+                Edge.dest_stop_id,
+                Edge.transport_type,
+                Edge.route_id,
+            )
             .filter(
                 Edge.status == "active",
                 or_(Edge.origin_stop_id.in_(stop_ids), Edge.dest_stop_id.in_(stop_ids)),
@@ -135,34 +160,38 @@ class LocationService:
 
         modes_by_stop: Dict[str, Set[str]] = {sid: set() for sid in stop_ids}
         routes_by_stop: Dict[str, Set[str]] = {sid: set() for sid in stop_ids}
-        for edge in edges:
-            mode = (edge.transport_type or "").strip().lower()
+        for origin_stop_id, dest_stop_id, transport_type, route_id in edge_rows:
+            mode = (transport_type or "").strip().lower()
             if mode == "walk":
                 continue
-            for sid in (edge.origin_stop_id, edge.dest_stop_id):
+            for sid in (origin_stop_id, dest_stop_id):
                 if sid in modes_by_stop:
                     if mode:
                         modes_by_stop[sid].add(mode)
-                    if edge.route_id:
-                        routes_by_stop[sid].add(str(edge.route_id))
+                    if route_id:
+                        routes_by_stop[sid].add(str(route_id))
 
-        mode_order = ["brt", "bus", "danfo", "keke", "ferry"]
+        mode_order = ["brt", "bus", "shuttle", "danfo", "keke", "ferry"]
+        from app.services.routing.interchanges import INTERCHANGE_DIRECTORY
+
         output: List[NearbyStopObject] = []
         for stop, dist_m, s_lat, s_lng in matches:
             st = (stop.stop_type or "stop").strip().lower()
-            is_terminal = st == "terminal"
+            is_terminal = st in ("terminal", "interchange")
             stop_modes = sorted(
                 modes_by_stop.get(stop.id, set()),
                 key=lambda m: mode_order.index(m) if m in mode_order else 99,
             )
             route_count = len(routes_by_stop.get(stop.id, set()))
+            hub_entry = INTERCHANGE_DIRECTORY.get(stop.id)
+            is_interchange = bool(hub_entry) or st in ("terminal", "hub", "interchange") or route_count >= 2 or len(stop_modes) >= 2
             output.append(
                 NearbyStopObject(
                     id=stop.id,
                     name=stop.name,
                     stop_type=st,
                     category="bus_terminal" if is_terminal else "bus_stop",
-                    category_label="Bus terminal" if is_terminal else "Bus stop",
+                    category_label="Transit interchange" if st == "interchange" else ("Bus terminal" if is_terminal else "Bus stop"),
                     administrative_area=stop.administrative_area,
                     city=stop.city or "Lagos",
                     latitude=s_lat,
@@ -172,12 +201,46 @@ class LocationService:
                     modes=stop_modes,
                     route_count=route_count,
                     connected_to_network=route_count > 0 or len(stop_modes) > 0,
+                    is_interchange=is_interchange,
+                    interchange_hint=hub_entry.get("bay_layout") if hub_entry else None,
+                    verification_status=stop.verification_status or "estimated",
                 )
             )
         return output
 
     def resolve_origin(self, lat: float, lng: float, accuracy: float) -> OriginObject:
+        validation = validate_service_area_point(lat, lng)
+        if validation.status == STATUS_INVALID_COORDINATES:
+            raise BusRideException(
+                validation.message,
+                status_code=422,
+                details=validation.to_dict(),
+            )
+
         confidence = self._calculate_confidence(accuracy)
+        if validation.status == STATUS_OUTSIDE_SERVICE_AREA:
+            outside_msg = (
+                "Your current location is outside Lagos State. "
+                "Rydr currently supports journeys within Lagos State only — select a starting point inside Lagos."
+            )
+            return OriginObject(
+                id=None,
+                name="Outside Lagos State",
+                latitude=validation.latitude if validation.latitude is not None else lat,
+                longitude=validation.longitude if validation.longitude is not None else lng,
+                type="Custom",
+                accuracy_meters=accuracy,
+                snapped=False,
+                distance_to_bus_stop=None,
+                bus_stop_id=None,
+                confidence_score=confidence,
+                resolved_address=None,
+                in_service_area=False,
+                service_area_status=STATUS_OUTSIDE_SERVICE_AREA,
+                service_area_message=outside_msg,
+                service_area_id=validation.service_area_id,
+            )
+
         stop, distance, stop_lat, stop_lng = self._find_nearest_stop(lat, lng)
         max_snap = settings.MAX_SNAP_DISTANCE_METERS
 
@@ -194,6 +257,10 @@ class LocationService:
                 bus_stop_id=stop.id,
                 confidence_score=confidence,
                 resolved_address=stop.administrative_area or stop.city,
+                in_service_area=True,
+                service_area_status=STATUS_VALID,
+                service_area_message=None,
+                service_area_id=validation.service_area_id,
             )
 
         address = self._reverse_geocode(lat, lng)
@@ -206,7 +273,11 @@ class LocationService:
             accuracy_meters=accuracy,
             snapped=False,
             distance_to_bus_stop=round(distance, 2) if distance is not None else None,
-            bus_stop_id=stop.id if stop is not None else None,
+            bus_stop_id=None,
             confidence_score=confidence,
             resolved_address=address,
+            in_service_area=True,
+            service_area_status=STATUS_VALID,
+            service_area_message=None,
+            service_area_id=validation.service_area_id,
         )

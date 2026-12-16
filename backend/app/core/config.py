@@ -30,7 +30,23 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = ""
 
     # Location Settings
-    MAX_SNAP_DISTANCE_METERS: float = 1000.0  # 1 km by default
+    # Only snap GPS directly onto a bus stop when standing right at the station/stop (<= 150m).
+    # Farther GPS fixes remain custom coordinates so FirstLastMileResolver evaluates all nearby
+    # boarding stops and preserves the passenger's real first-mile walking distance.
+    MAX_SNAP_DISTANCE_METERS: float = 150.0
+
+    # Routing Walking Policy (tunable starting defaults — override per environment/deployment)
+    # Distinguishes direct walking, first-mile access, interchange transfer (per transfer walk),
+    # last-mile egress, and cumulative total walking across the entire journey.
+    ROUTING_MAX_DIRECT_WALK_METERS: float = 1000.0
+    ROUTING_DIRECT_WALK_PREFER_TRANSIT_METERS: float = 650.0
+    ROUTING_COMFORTABLE_ACCESS_WALK_METERS: float = 900.0
+    ROUTING_MAX_ACCESS_WALK_METERS: float = 1800.0
+    ROUTING_COMFORTABLE_TRANSFER_WALK_METERS: float = 400.0
+    ROUTING_MAX_TRANSFER_WALK_METERS: float = 1100.0  # per individual transfer walk leg
+    ROUTING_COMFORTABLE_EGRESS_WALK_METERS: float = 900.0
+    ROUTING_MAX_EGRESS_WALK_METERS: float = 1800.0
+    ROUTING_MAX_TOTAL_WALK_METERS: float = 2200.0  # cumulative across all walking in a journey
 
     # Auth & Security Settings
     # Expected Firebase project identifier (e.g. rydr-2f9b9) for token audience validation

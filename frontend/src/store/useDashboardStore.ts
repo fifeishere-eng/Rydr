@@ -7,6 +7,7 @@ import {
   reconcileRecentDestinations,
   reconcileSavedLocations,
 } from '../utils/savedPlacesSync';
+import { classifyApiRequestError } from '../utils/locationSearch';
 
 export interface Location {
   id?: string;
@@ -246,57 +247,72 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
         });
         Analytics.logEvent('Dashboard_Viewed', { mode: 'authenticated' });
       } catch (err: any) {
-        const statusCode = err?.response?.status;
-        if (statusCode === 401 || statusCode === 403 || statusCode === 503) {
-          const localRecentStr = await SecureStore.getItemAsync(LOCAL_RECENTS_KEY);
-          const localSavedStr = await SecureStore.getItemAsync(LOCAL_SAVED_KEY);
+        const classified = classifyApiRequestError(err);
+        const localRecentStr = await SecureStore.getItemAsync(LOCAL_RECENTS_KEY);
+        const localSavedStr = await SecureStore.getItemAsync(LOCAL_SAVED_KEY);
+        const localSaved = safeParseArray<Location>(localSavedStr);
+        const localRecents = safeParseArray<Location>(localRecentStr);
+
+        if (classified.kind === 'auth_required') {
           set({
             activeJourneys: [],
-            recentDestinations: safeParseArray<Location>(localRecentStr),
-            savedLocations: safeParseArray<Location>(localSavedStr),
+            recentDestinations: localRecents,
+            savedLocations: localSaved,
             isLoading: false,
             isOffline: false,
             isDemoData: false,
-            error:
-              statusCode === 503
-                ? 'Account sync is temporarily unavailable. Saved places are stored on this device.'
-                : 'Sign in again to sync saved places across devices.',
+            error: 'Sign in again to sync saved places across devices.',
           });
           return;
         }
 
         const cachedStr = await SecureStore.getItemAsync('cached_dashboard');
-        const localSaved = safeParseArray<Location>(await SecureStore.getItemAsync(LOCAL_SAVED_KEY));
-        const localRecents = safeParseArray<Location>(
-          await SecureStore.getItemAsync(LOCAL_RECENTS_KEY)
-        );
+        let cachedData: any = null;
         if (cachedStr) {
           try {
-            const data = JSON.parse(cachedStr);
-            set({
-              activeJourneys: data.active_journeys || [],
-              recentDestinations:
-                localRecents.length > 0 ? localRecents : data.recent_destinations || [],
-              savedLocations: localSaved.length > 0 ? localSaved : data.saved_locations || [],
-              isLoading: false,
-              isOffline: true,
-              isDemoData: false,
-            });
-            Analytics.logEvent('Dashboard_Viewed', { mode: 'offline_cache' });
-            return;
+            cachedData = JSON.parse(cachedStr);
           } catch {
-            // fall through to local arrays
+            cachedData = null;
           }
         }
 
+        const hydratedJourneys = cachedData?.active_journeys || [];
+        const hydratedRecents =
+          localRecents.length > 0 ? localRecents : cachedData?.recent_destinations || [];
+        const hydratedSaved =
+          localSaved.length > 0 ? localSaved : cachedData?.saved_locations || [];
+
+        if (classified.isOffline) {
+          set({
+            activeJourneys: hydratedJourneys,
+            recentDestinations: hydratedRecents,
+            savedLocations: hydratedSaved,
+            isLoading: false,
+            isOffline: true,
+            isDemoData: false,
+            error: cachedData
+              ? null
+              : 'No internet connection. Showing saved places stored on this device.',
+          });
+          if (cachedData) {
+            Analytics.logEvent('Dashboard_Viewed', { mode: 'offline_cache' });
+          }
+          return;
+        }
+
+        // Backend 5xx, gateway outage, timeout, or transport failure while online:
+        // preserve local saved places WITHOUT falsely claiming "No internet connection".
         set({
-          activeJourneys: [],
-          recentDestinations: localRecents,
-          savedLocations: localSaved,
+          activeJourneys: hydratedJourneys,
+          recentDestinations: hydratedRecents,
+          savedLocations: hydratedSaved,
           isLoading: false,
-          isOffline: true,
+          isOffline: false,
           isDemoData: false,
-          error: 'No internet connection. Showing saved places stored on this device.',
+          error:
+            classified.kind === 'request_timeout'
+              ? 'Account sync timed out. Saved places stored on this device remain available.'
+              : 'Account sync is temporarily unavailable due to a server issue. Saved places stored on this device remain available.',
         });
       }
     } catch (e: any) {
@@ -322,13 +338,23 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
         nearbyStopsError: null,
       });
     } catch (err: any) {
-      const isNetwork = !err?.response;
+      const classified = classifyApiRequestError(err);
+      let nearbyStopsError = 'Could not load nearby transit stops right now.';
+      if (classified.isOffline) {
+        nearbyStopsError = 'Unable to load nearby stops while offline.';
+      } else if (classified.kind === 'request_timeout') {
+        nearbyStopsError = 'Loading nearby stops timed out. Pull to refresh to try again.';
+      } else if (classified.kind === 'server_error' || classified.kind === 'gateway_unavailable') {
+        nearbyStopsError =
+          'Could not load nearby transit stops due to a temporary server error. Try again shortly.';
+      } else if (classified.kind === 'service_unreachable') {
+        nearbyStopsError =
+          'Could not reach the Rydr server to load nearby stops right now. Try again shortly.';
+      }
       set({
         nearbyStops: [],
         nearbyStopsLoading: false,
-        nearbyStopsError: isNetwork
-          ? 'Unable to load nearby stops while offline.'
-          : 'Could not load nearby transit stops right now.',
+        nearbyStopsError,
       });
     }
   },

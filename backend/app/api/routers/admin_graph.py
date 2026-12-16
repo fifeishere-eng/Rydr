@@ -12,13 +12,15 @@ from app.services.pipeline.adapters import (
     CustomCSVAdapter,
     GTFSAdapter,
     CuratedRecordsAdapter,
+    OSMLagosTransitAdapter,
+    CommunityFeedAdapter,
 )
 from app.services.pipeline.importer import TransitImporter
 from app.services.pipeline.lagos_corridors import LAGOS_CURATED_BASELINE
 from app.services.pipeline.road_geometry import RoadGeometryEnricher
 from app.services.graph.builder import TransitGraphBuilder
 from app.services.graph.quality import GraphQualityAssessor
-from app.services.routing.graph_provider import get_graph_provider
+from app.services.routing.graph_provider import get_graph_provider, load_graphml_multidigraph
 from app.models.graph import GraphSnapshot
 
 router = APIRouter(tags=["Admin Graph"], dependencies=[Depends(require_admin_api_key)])
@@ -27,7 +29,7 @@ router = APIRouter(tags=["Admin Graph"], dependencies=[Depends(require_admin_api
 class ImportRequest(BaseModel):
     file_content: str
     source_name: str = "custom_json"
-    format: str = "json"  # json, csv, gtfs, curated
+    format: str = "json"  # json, csv, gtfs, curated, osm, community
 
 
 class BuildGraphRequest(BaseModel):
@@ -65,6 +67,10 @@ def import_transit_data(req: ImportRequest, db: Session = Depends(get_db)):
         adapter = GTFSAdapter()
     elif fmt == "curated":
         adapter = CuratedRecordsAdapter()
+    elif fmt == "osm":
+        adapter = OSMLagosTransitAdapter()
+    elif fmt == "community":
+        adapter = CommunityFeedAdapter()
     else:
         adapter = CustomJSONAdapter()
 
@@ -92,7 +98,7 @@ def seed_curated_lagos_baseline(auto_build_and_activate: bool = True, db: Sessio
         snapshot = builder.build_and_snapshot("rydr_curated_lagos_v1")
         snapshot_id = snapshot.id
 
-        G = nx.read_graphml(snapshot.serialized_artifact_path)
+        G = load_graphml_multidigraph(snapshot.serialized_artifact_path)
         quality = GraphQualityAssessor.assess_graph(G)
         if quality["status"] == "INVALID":
             raise HTTPException(status_code=400, detail=f"Built graph invalid: {quality.get('reason')}")
@@ -137,7 +143,7 @@ def enrich_edge_road_geometries(
         snapshot = builder.build_and_snapshot("rydr_curated_lagos_v1_enriched")
         snapshot_id = snapshot.id
 
-        G = nx.read_graphml(snapshot.serialized_artifact_path)
+        G = load_graphml_multidigraph(snapshot.serialized_artifact_path)
         quality = GraphQualityAssessor.assess_graph(G)
         if quality["status"] == "INVALID":
             raise HTTPException(status_code=400, detail=f"Built graph invalid: {quality.get('reason')}")
@@ -182,7 +188,7 @@ def activate_graph_snapshot(snapshot_id: str, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Snapshot not found")
 
     try:
-        G = nx.read_graphml(snapshot.serialized_artifact_path)
+        G = load_graphml_multidigraph(snapshot.serialized_artifact_path)
         quality = GraphQualityAssessor.assess_graph(G)
 
         if quality["status"] == "INVALID":

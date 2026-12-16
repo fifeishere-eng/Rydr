@@ -7,6 +7,7 @@ import { isDemoFallbackAllowed } from './useSettingsStore';
 import { Analytics } from '../utils/analytics';
 import { LocationQualityEvaluator } from '../utils/LocationQualityEvaluator';
 import { isAbortOrCancelError } from '../utils/departureTime';
+import { classifyApiRequestError } from '../utils/locationSearch';
 
 export interface OriginObject {
   id: string | null;
@@ -767,6 +768,19 @@ export const useLocationStore = create<LocationState>((set, get) => ({
         if (reqSeq !== activeRequestSeq) return;
         activeResolveAbortController = null;
 
+        // Backend is authoritative for Lagos service-area eligibility (no polygon logic client-side).
+        if (response.data?.data?.in_service_area === false) {
+          set({
+            status: 'ERROR',
+            failureReason: 'unexpected',
+            isRetrying: false,
+            errorMessage:
+              response.data?.data?.service_area_message ||
+              'Your current location is outside Lagos State. Rydr supports journeys within Lagos State only — search for a starting point in Lagos instead.',
+          });
+          return;
+        }
+
         const originObj: OriginObject = { ...response.data.data, isDemoData: false };
         await SecureStore.setItemAsync('cached_origin_object', JSON.stringify(originObj));
         if (reqSeq !== activeRequestSeq) return;
@@ -786,15 +800,28 @@ export const useLocationStore = create<LocationState>((set, get) => ({
         activeResolveAbortController = null;
 
         if (!allowDemo) {
-          const isNetwork = !error?.response;
+          const classified = classifyApiRequestError(error);
+          let resolveErrMsg =
+            error?.response?.data?.message ||
+            'Unable to resolve your location with the Rydr server. Please retry or choose a starting stop manually.';
+          if (classified.isOffline) {
+            resolveErrMsg =
+              'GPS coordinates were acquired, but you appear to be offline. Reconnect or pick a starting stop manually.';
+          } else if (classified.kind === 'request_timeout') {
+            resolveErrMsg =
+              'GPS coordinates were acquired, but matching your nearest stop timed out. Retry or pick a starting stop manually.';
+          } else if (classified.kind === 'server_error' || classified.kind === 'gateway_unavailable') {
+            resolveErrMsg =
+              'GPS coordinates were acquired, but Rydr hit a temporary server error matching your nearest stop. Retry or pick a stop manually.';
+          } else if (classified.kind === 'service_unreachable') {
+            resolveErrMsg =
+              'GPS coordinates were acquired, but Rydr could not reach the server right now. Retry or pick a starting stop manually.';
+          }
           set({
             status: 'ERROR',
             failureReason: 'unexpected',
             isRetrying: false,
-            errorMessage: isNetwork
-              ? 'GPS coordinates were acquired, but Rydr could not reach the server to match your nearest stop. Check your connection or pick a stop manually.'
-              : error?.response?.data?.message ||
-                'Unable to resolve your location with the Rydr server. Please retry or choose a starting stop manually.',
+            errorMessage: resolveErrMsg,
           });
           return;
         }

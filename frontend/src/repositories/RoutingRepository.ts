@@ -32,6 +32,7 @@ export interface RerouteQueryParams {
   previousJourneyId: string;
   prefs?: RoutingPreferences;
   departureTime?: string;
+  signal?: AbortSignal;
 }
 
 export class RoutingRepository {
@@ -152,18 +153,24 @@ export class RoutingRepository {
       max_transfers: null,
     };
 
+    const requestedDepartureIso = params.departureTime || formatLagosIsoTimestamp(new Date());
+
     try {
-      const response = await apiClient.post('/routing/reroute', {
-        current_lat: params.currentLat,
-        current_lng: params.currentLng,
-        destination_id: params.destStopId || null,
-        destination_name: params.destName || null,
-        destination_lat: params.destLat ?? null,
-        destination_lng: params.destLng ?? null,
-        previous_journey_id: params.previousJourneyId,
-        departure_time: params.departureTime || new Date().toISOString(),
-        preferences,
-      });
+      const response = await apiClient.post(
+        '/routing/reroute',
+        {
+          current_lat: params.currentLat,
+          current_lng: params.currentLng,
+          destination_id: params.destStopId || null,
+          destination_name: params.destName || null,
+          destination_lat: params.destLat ?? null,
+          destination_lng: params.destLng ?? null,
+          previous_journey_id: params.previousJourneyId,
+          departure_time: requestedDepartureIso,
+          preferences,
+        },
+        params.signal ? { signal: params.signal } : undefined
+      );
 
       const envelope = response.data;
       const payload = envelope?.data || envelope;
@@ -172,19 +179,48 @@ export class RoutingRepository {
         isDemoData: false,
       }));
 
+      if (journeys.length === 0) {
+        const classified = classifyEmptyRouteResponse({
+          dataSource: payload?.data_source,
+          emptyReason: payload?.empty_reason,
+          serviceWindowHint: payload?.service_window_hint,
+          serverMessage: envelope?.message,
+          departureIso: requestedDepartureIso,
+        });
+        return {
+          journeys: [],
+          dataSource: payload?.data_source === 'unavailable' ? 'unavailable' : 'live_graph',
+          graphSnapshotVersion: payload?.graph_snapshot_version || null,
+          errorMessage: classified.message,
+          failureReason: classified.failureReason,
+          serviceWindowHint: classified.serviceWindowHint,
+          nextServiceDepartureTime: payload?.next_service_departure_time || null,
+          coverageDetail: payload?.coverage_detail || null,
+        };
+      }
+
       return {
         journeys,
-        dataSource: journeys.length > 0 ? 'live_graph' : 'unavailable',
-        graphSnapshotVersion: payload?.graph_snapshot_version || null,
-        errorMessage: journeys.length === 0 ? envelope?.message || 'No alternative routes found.' : undefined,
+        dataSource: 'live_graph',
+        graphSnapshotVersion: payload?.graph_snapshot_version || journeys[0].graph_snapshot_version,
       };
     } catch (error: any) {
+      const classified = classifyRoutingRequestError(error);
+      if (classified.failureReason === 'canceled') {
+        return {
+          journeys: [],
+          dataSource: 'live_graph',
+          failureReason: 'canceled',
+        };
+      }
       return {
         journeys: [],
         dataSource: 'unavailable',
         errorMessage:
-          error?.response?.data?.message ||
+          classified.message ||
           'Rerouting failed because the Rydr routing server could not be reached.',
+        failureReason: classified.failureReason,
+        httpStatus: classified.httpStatus,
       };
     }
   }

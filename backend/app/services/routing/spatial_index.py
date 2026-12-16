@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 import math
 import networkx as nx
 
@@ -44,7 +44,7 @@ class NetworkXSpatialIndex(SpatialIndex):
     Skips temporary injected custom origin/destination nodes (`type == "Custom"`).
     """
 
-    def __init__(self, graph: nx.DiGraph):
+    def __init__(self, graph: Union[nx.DiGraph, nx.MultiDiGraph]):
         self.graph = graph
 
     def find_nearest_nodes(

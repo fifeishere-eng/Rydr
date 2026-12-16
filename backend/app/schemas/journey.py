@@ -7,6 +7,12 @@ class RoutingPreferences(BaseModel):
     prefer_cheapest: bool = False
     prefer_fastest: bool = True
     max_transfers: Optional[int] = Field(default=None, ge=0, le=10)
+    # Optional per-request walking policy overrides (meters)
+    max_direct_walk_meters: Optional[float] = Field(default=None, ge=0.0, le=5000.0)
+    max_access_walk_meters: Optional[float] = Field(default=None, ge=100.0, le=5000.0)
+    max_transfer_walk_meters: Optional[float] = Field(default=None, ge=0.0, le=3000.0)
+    max_egress_walk_meters: Optional[float] = Field(default=None, ge=100.0, le=5000.0)
+    max_total_walk_meters: Optional[float] = Field(default=None, ge=100.0, le=8000.0)
 
 
 class LegStop(BaseModel):
@@ -17,7 +23,7 @@ class LegStop(BaseModel):
 
 
 class JourneyLeg(BaseModel):
-    mode: str  # 'walk', 'danfo', 'brt', 'keke', 'bus', 'ferry'
+    mode: str  # 'walk', 'danfo', 'brt', 'keke', 'bus', 'ferry', 'shuttle'
     start_name: str
     end_name: str
     start_lat: float
@@ -40,7 +46,9 @@ class JourneyLeg(BaseModel):
     fare_type: str = "model_estimate"  # verified, provider_estimate, model_estimate, user_confirmed
     duration_type: str = "model_estimate"
     instruction: Optional[str] = None
-    verification_status: str = "estimated"
+    verification_status: str = "estimated"  # verified | provider_supplied | estimated | community_submitted | unverified
+    interchange_hub: Optional[Dict[str, Any]] = None
+    transfer_tip: Optional[str] = None
 
 
 class Metric(BaseModel):
@@ -79,6 +87,7 @@ class JourneyObject(BaseModel):
     total_fare: float
     fare_type: str = "model_estimate"  # verified, provider_estimate, model_estimate, mixed
     duration_type: str = "model_estimate"
+    verification_status: str = "estimated"  # verified, provider_supplied, estimated, community_submitted, unverified, mixed
     number_of_transfers: int
     confidence_score: float
     explanation: str
@@ -124,7 +133,7 @@ class RouteGenerationResponse(BaseModel):
     journeys: List[JourneyObject]
     data_source: str = "live_graph"
     graph_snapshot_version: Optional[str] = None
-    empty_reason: Optional[str] = None  # no_scheduled_service | no_nearby_transit_stop | no_connecting_route | graph_unavailable
+    empty_reason: Optional[str] = None  # outside_service_area | no_scheduled_service | no_nearby_transit_stop | no_connecting_route | graph_unavailable | transit_data_unverified
     service_window_hint: Optional[str] = None
     next_service_departure_time: Optional[str] = None
     coverage_detail: Optional[Dict[str, Any]] = None

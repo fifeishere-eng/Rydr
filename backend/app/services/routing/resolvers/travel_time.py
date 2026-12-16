@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Dict, Any, Optional
+from app.services.routing.path_metrics import estimate_boarding_wait_minutes
 
 
 class TravelTimeEstimate:
@@ -47,29 +48,35 @@ class FrequencyResolver:
     def calculate_wait_time(frequency_minutes: Optional[int], current_time: datetime) -> float:
         if not frequency_minutes or frequency_minutes <= 0:
             return 0.0
-        return float(frequency_minutes) / 2.0
+        return float(min(float(frequency_minutes) / 2.0, 10.0))
 
 
 class TravelTimeResolver:
     """Determines how long a traversal takes given service calendars, operating hours, and headways."""
 
     @classmethod
-    def estimate(cls, edge_data: Dict[str, Any], arrival_time: datetime) -> TravelTimeEstimate:
+    def estimate(
+        cls,
+        edge_data: Dict[str, Any],
+        arrival_time: datetime,
+        is_boarding: bool = True,
+        ignore_schedule: bool = False,
+    ) -> TravelTimeEstimate:
         base_travel_minutes = float(edge_data.get("duration_minutes", 0.0))
-        mode = (edge_data.get("mode") or "walk").lower()
+        mode = str(edge_data.get("mode") or "bus").strip().lower()
 
         if mode == "walk":
             return TravelTimeEstimate(True, base_travel_minutes, 0.0)
 
-        calendar_id = edge_data.get("calendar_id", "daily")
-        if not ServiceCalendarResolver.is_service_active(calendar_id, arrival_time):
-            return TravelTimeEstimate(False, 0.0, 0.0)
+        if not ignore_schedule:
+            calendar_id = edge_data.get("calendar_id", "daily")
+            if not ServiceCalendarResolver.is_service_active(calendar_id, arrival_time):
+                return TravelTimeEstimate(False, 0.0, 0.0)
 
-        op_start = edge_data.get("operating_hours_start") or None
-        op_end = edge_data.get("operating_hours_end") or None
-        if not OperatingHoursResolver.is_operating(op_start, op_end, arrival_time):
-            return TravelTimeEstimate(False, 0.0, 0.0)
+            op_start = edge_data.get("operating_hours_start") or None
+            op_end = edge_data.get("operating_hours_end") or None
+            if not OperatingHoursResolver.is_operating(op_start, op_end, arrival_time):
+                return TravelTimeEstimate(False, 0.0, 0.0)
 
-        freq = edge_data.get("frequency_minutes")
-        wait_minutes = FrequencyResolver.calculate_wait_time(int(freq) if freq else None, arrival_time)
+        wait_minutes = float(estimate_boarding_wait_minutes(edge_data)) if is_boarding else 0.0
         return TravelTimeEstimate(True, base_travel_minutes, wait_minutes)

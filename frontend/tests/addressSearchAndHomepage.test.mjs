@@ -466,3 +466,433 @@ test('Origin + destination search parity and map destination correction are wire
   assert.doesNotMatch(pinModalSrc, /precision:\s*'entrance'/);
 });
 
+test('Stage 1: Online gateway/timeout errors never misreport offline, and GPS origins > 150m preserve real coordinates', () => {
+  // 1. Web online (navigator.onLine === true) + ERR_NETWORK (e.g. CORS-less 502/504) must NOT claim offline
+  const originalNavigator = globalThis.navigator;
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { onLine: true },
+      configurable: true,
+    });
+    assert.equal(
+      locationSearch.isLikelyNetworkOfflineError({ code: 'ERR_NETWORK', message: 'Network Error' }),
+      false
+    );
+    assert.equal(
+      locationSearch.isLikelyNetworkOfflineError({ code: 'ECONNABORTED', message: 'timeout of 15000ms exceeded' }),
+      false
+    );
+
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { onLine: false },
+      configurable: true,
+    });
+    assert.equal(
+      locationSearch.isLikelyNetworkOfflineError({ code: 'ERR_NETWORK', message: 'Network Error' }),
+      true
+    );
+
+    // Native (no navigator.onLine): never automatically claim "offline" for unconfirmed transport errors
+    Object.defineProperty(globalThis, 'navigator', {
+      value: undefined,
+      configurable: true,
+    });
+    assert.equal(
+      locationSearch.isLikelyNetworkOfflineError({ code: 'ECONNABORTED', message: 'timeout of 15000ms exceeded' }),
+      false
+    );
+    assert.equal(
+      locationSearch.isLikelyNetworkOfflineError({ code: 'ERR_NETWORK', message: 'Network Error' }),
+      false
+    );
+    assert.equal(
+      locationSearch.classifyApiRequestError({ code: 'ERR_NETWORK', message: 'Network Error' }).kind,
+      'service_unreachable'
+    );
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: originalNavigator,
+      configurable: true,
+    });
+  }
+
+  // 2. GPS origin 600m from Yaba with legacy/coarse snapped originObject MUST keep passengerStartCoords
+  const farGpsResolved = locationSearch.resolveInitialOriginForRouting({
+    rawOrigin: {
+      id: 'lag-yaba',
+      bus_stop_id: 'lag-yaba',
+      name: 'Yaba Bus Terminal',
+      latitude: 6.5095,
+      longitude: 3.3711,
+      type: 'Bus Stop',
+      snapped: true,
+      distance_to_bus_stop: 600,
+    },
+    originSource: 'gps',
+    passengerStartCoords: { latitude: 6.5149, longitude: 3.3711 },
+  });
+  assert.equal(farGpsResolved.stopId, null);
+  assert.equal(farGpsResolved.lat, 6.5149);
+  assert.equal(farGpsResolved.lng, 3.3711);
+  assert.match(farGpsResolved.name, /Current location/);
+
+  // 3. GPS origin 80m directly at Yaba stays snapped cleanly
+  const nearGpsResolved = locationSearch.resolveInitialOriginForRouting({
+    rawOrigin: {
+      id: 'lag-yaba',
+      bus_stop_id: 'lag-yaba',
+      name: 'Yaba Bus Terminal',
+      latitude: 6.5095,
+      longitude: 3.3711,
+      type: 'Bus Stop',
+      snapped: true,
+      distance_to_bus_stop: 80,
+    },
+    originSource: 'gps',
+    passengerStartCoords: { latitude: 6.5102, longitude: 3.3711 },
+  });
+  assert.equal(nearGpsResolved.stopId, 'lag-yaba');
+  assert.equal(nearGpsResolved.name, 'Yaba Bus Terminal');
+
+  // 4. Manual bus stop selection preserves stopId and coordinates
+  const manualStop = locationSearch.resolveInitialOriginForRouting({
+    rawOrigin: {
+      id: 'lag-oshodi',
+      bus_stop_id: 'lag-oshodi',
+      name: 'Oshodi Transport Interchange',
+      latitude: 6.5568,
+      longitude: 3.3488,
+      type: 'Bus Stop',
+      snapped: true,
+    },
+    originSource: 'manual',
+    passengerStartCoords: null,
+  });
+  assert.equal(manualStop.stopId, 'lag-oshodi');
+  assert.equal(manualStop.lat, 6.5568);
+});
+
+test('Phase A: Backend HTTP 500/502/timeout/CORS errors are never misclassified as offline across search, resolve, and dashboard', async () => {
+  const originalNavigator = globalThis.navigator;
+  const setNav = (val) => {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: val,
+      configurable: true,
+      writable: true,
+    });
+  };
+
+  try {
+    setNav({ onLine: true });
+
+    // 1. Direct classifier matrix checks
+    assert.equal(
+      locationSearch.classifyApiRequestError({ response: { status: 500 } }).kind,
+      'server_error'
+    );
+    assert.equal(
+      locationSearch.classifyApiRequestError({ response: { status: 502 } }).kind,
+      'gateway_unavailable'
+    );
+    assert.equal(
+      locationSearch.classifyApiRequestError({ response: { status: 429 } }).kind,
+      'rate_limited'
+    );
+    assert.equal(
+      locationSearch.classifyApiRequestError({ response: { status: 400 } }).kind,
+      'client_error'
+    );
+    assert.equal(
+      locationSearch.classifyApiRequestError({ code: 'ECONNABORTED', message: 'timeout' }).kind,
+      'request_timeout'
+    );
+    assert.equal(
+      locationSearch.classifyApiRequestError({ code: 'ERR_NETWORK', message: 'Network Error' }).kind,
+      'service_unreachable'
+    );
+
+    // 2. resolveTypedAddressQuery on HTTP 500 vs online ERR_NETWORK vs genuine offline
+    let nextReject = { response: { status: 500, data: { error: 'internal_server_error' } } };
+    const failingLocationSearch = loadTsModule('src/utils/locationSearch.ts', {
+      '../api/client': {
+        apiClient: {
+          get: async () => {
+            throw nextReject;
+          },
+        },
+      },
+    });
+
+    const res500 = await failingLocationSearch.resolveTypedAddressQuery('Allen Avenue, Ikeja');
+    assert.equal(res500.offline, false);
+    assert.equal(res500.errorKind, 'server_error');
+    assert.doesNotMatch(res500.resolutionNote, /no internet connection/i);
+    assert.match(res500.resolutionNote, /server error/i);
+
+    nextReject = { code: 'ERR_NETWORK', message: 'Network Error' };
+    const resCorsOnline = await failingLocationSearch.resolveTypedAddressQuery('Allen Avenue, Ikeja');
+    assert.equal(resCorsOnline.offline, false);
+    assert.equal(resCorsOnline.errorKind, 'service_unreachable');
+    assert.doesNotMatch(resCorsOnline.resolutionNote, /no internet connection/i);
+
+    setNav({ onLine: false });
+    const resOffline = await failingLocationSearch.resolveTypedAddressQuery('Allen Avenue, Ikeja');
+    assert.equal(resOffline.offline, true);
+    assert.equal(resOffline.errorKind, 'device_offline');
+    assert.match(resOffline.resolutionNote, /no internet connection/i);
+
+    // 3. useDashboardStore: HTTP 500 and online ERR_NETWORK must NOT claim offline
+    setNav({ onLine: true });
+    const memStore = new Map();
+    let dashError = { response: { status: 500 } };
+    const dashMod = loadTsModule('src/store/useDashboardStore.ts', {
+      '../utils/storage': {
+        SafeStorage: {
+          getItemAsync: async (k) => memStore.get(k) ?? null,
+          setItemAsync: async (k, v) => {
+            memStore.set(k, v);
+          },
+        },
+      },
+      '../api/client': {
+        apiClient: {
+          get: async () => {
+            throw dashError;
+          },
+        },
+      },
+      './useAuthStore': {
+        useAuthStore: {
+          getState: () => ({ user: { id: 'u1', is_guest: false }, token: 'valid-token' }),
+        },
+      },
+      '../utils/analytics': { Analytics: { logEvent: () => {} } },
+    });
+
+    const dashStore = dashMod.useDashboardStore;
+    await dashStore.getState().fetchDashboardData();
+    assert.equal(dashStore.getState().isOffline, false);
+    assert.doesNotMatch(dashStore.getState().error || '', /no internet connection/i);
+
+    dashError = { code: 'ERR_NETWORK', message: 'Network Error' };
+    await dashStore.getState().fetchNearbyStops(6.6018, 3.3515);
+    assert.doesNotMatch(dashStore.getState().nearbyStopsError || '', /while offline/i);
+
+    setNav({ onLine: false });
+    await dashStore.getState().fetchNearbyStops(6.6018, 3.3515);
+    assert.match(dashStore.getState().nearbyStopsError || '', /offline/i);
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: originalNavigator,
+      configurable: true,
+    });
+  }
+
+  // 4. DestinationSearchScreen surfaces /search/resolve failure messages instead of dropping them silently
+  const destSearchSrc = fs.readFileSync(
+    path.join(FRONTEND_ROOT, 'src/screens/search/DestinationSearchScreen.tsx'),
+    'utf8'
+  );
+  assert.match(destSearchSrc, /setSubmitErrorMessage/);
+  assert.match(destSearchSrc, /outcome\.resolutionNote/);
+});
+
+test('Phase B: frontend distinguishes outside_service_area vs unresolved vs approximate Lagos matches and enforces backend pin verdicts', async () => {
+  // 1. resolveTypedAddressQuery distinguishes outside_service_area, unresolved, approximate, and exact
+  let nextResolvePayload = null;
+  let nextReversePayload = null;
+  const phaseBApiClient = {
+    get: async (url) => {
+      if (url === '/search/resolve') {
+        return { data: { data: nextResolvePayload } };
+      }
+      if (url === '/search/reverse') {
+        return { data: { data: nextReversePayload } };
+      }
+      if (url === '/search') {
+        return {
+          data: {
+            data: {
+              suggestions: [],
+              saved_locations: [],
+              provider_status: 'ok',
+              service_area_status: 'outside_service_area',
+              service_area_message:
+                "Rydr currently supports journeys within Lagos State only. 'Abuja' is outside Lagos State.",
+              resolution_note:
+                "Rydr currently supports journeys within Lagos State only. 'Abuja' is outside Lagos State.",
+            },
+          },
+        };
+      }
+      return { data: { data: {} } };
+    },
+  };
+
+  const phaseBLocSearch = loadTsModule('src/utils/locationSearch.ts', {
+    '../api/client': { apiClient: phaseBApiClient },
+  });
+
+  // 1a. Outside service area (Wuse II, Abuja)
+  nextResolvePayload = {
+    resolved: null,
+    alternatives: [],
+    nearby_stops: [],
+    provider: 'photon_osm',
+    provider_status: 'ok',
+    service_area_status: 'outside_service_area',
+    service_area_message:
+      "Rydr currently supports journeys within Lagos State only. 'Wuse II, Abuja' is outside Lagos State.",
+    resolution_note:
+      "Rydr currently supports journeys within Lagos State only. 'Wuse II, Abuja' is outside Lagos State.",
+  };
+  const outOutside = await phaseBLocSearch.resolveTypedAddressQuery('Wuse II, Abuja');
+  assert.equal(outOutside.resolved, null);
+  assert.equal(outOutside.serviceAreaStatus, 'outside_service_area');
+  assert.match(outOutside.serviceAreaMessage || '', /Lagos State only/i);
+  assert.equal(outOutside.offline, false);
+
+  // 1b. Unresolved Lagos address (distinct from outside_service_area)
+  nextResolvePayload = {
+    resolved: null,
+    alternatives: [],
+    nearby_stops: [],
+    provider: 'photon_osm',
+    provider_status: 'ok',
+    service_area_status: 'unresolved',
+    service_area_message: null,
+    resolution_note: 'No matching address or landmark was found in Lagos.',
+  };
+  const outUnresolved = await phaseBLocSearch.resolveTypedAddressQuery(
+    '999 Zyxwvut Imaginary Crescent, Lagos'
+  );
+  assert.equal(outUnresolved.resolved, null);
+  assert.equal(outUnresolved.serviceAreaStatus, 'unresolved');
+  assert.equal(outUnresolved.serviceAreaMessage, null);
+  assert.match(outUnresolved.resolutionNote || '', /No matching address/i);
+
+  // 1c. Approximate Lagos neighbourhood preserves pin-confirmation requirement
+  nextResolvePayload = {
+    resolved: {
+      id: 'photon:N14178015857',
+      name: 'Agidingbi',
+      type: 'Neighbourhood',
+      subtitle: 'Ikeja, Lagos',
+      category: 'neighbourhood',
+      precision: 'neighbourhood',
+      is_exact: false,
+      needs_pin_confirmation: true,
+      latitude: 6.62226,
+      longitude: 3.35561,
+      service_area_status: 'valid',
+    },
+    alternatives: [],
+    nearby_stops: [],
+    provider: 'photon_osm',
+    provider_status: 'ok',
+    service_area_status: 'valid',
+  };
+  const outApprox = await phaseBLocSearch.resolveTypedAddressQuery('Agidingbi, Ikeja, Lagos');
+  assert.equal(outApprox.serviceAreaStatus, 'valid');
+  assert.equal(outApprox.resolved?.is_exact, false);
+  assert.equal(outApprox.resolved?.needs_pin_confirmation, true);
+  assert.equal(outApprox.resolved?.service_area_status, 'valid');
+
+  // 2. reverseGeocodeCoordinate surfaces backend-authoritative inServiceArea=false for outside pins
+  nextReversePayload = {
+    location: {
+      id: 'pin:9.07650,7.47600',
+      name: 'Outside Lagos State',
+      type: 'Outside Service Area',
+      latitude: 9.0765,
+      longitude: 7.476,
+      category: 'manual_pin',
+      precision: 'manual_pin',
+      service_area_status: 'outside_service_area',
+    },
+    provider: 'service_area_validator',
+    provider_status: 'outside_service_area',
+    in_service_area: false,
+    service_area_status: 'outside_service_area',
+    service_area_message:
+      'This location is outside Lagos State. Rydr currently supports journeys within Lagos State only.',
+  };
+  const revOutside = await phaseBLocSearch.reverseGeocodeCoordinate(9.0765, 7.476);
+  assert.equal(revOutside.inServiceArea, false);
+  assert.equal(revOutside.location.service_area_status, 'outside_service_area');
+  assert.match(revOutside.serviceAreaMessage || '', /outside Lagos State/i);
+
+  // 3. classifyEmptyRouteResponse distinguishes outside_service_area from no_nearby_transit_stop
+  const classifiedOutside = departureTime.classifyEmptyRouteResponse({
+    dataSource: 'live_graph',
+    emptyReason: 'outside_service_area',
+    serverMessage: 'Destination (Wuse II) is outside Lagos State.',
+    departureIso: '2026-12-16T10:00:00+01:00',
+  });
+  assert.equal(classifiedOutside.failureReason, 'outside_service_area');
+  assert.match(classifiedOutside.message, /outside Lagos State/i);
+
+  const classifiedCoverage = departureTime.classifyEmptyRouteResponse({
+    dataSource: 'live_graph',
+    emptyReason: 'no_nearby_transit_stop',
+    serverMessage: 'No nearby stop in Epe.',
+    departureIso: '2026-12-16T10:00:00+01:00',
+  });
+  assert.equal(classifiedCoverage.failureReason, 'no_nearby_transit_stop');
+
+  // 4. useSearchStore stores backend serviceAreaStatus & serviceAreaMessage from /search
+  const searchStoreMod = loadTsModule('src/store/useSearchStore.ts', {
+    '../api/client': { apiClient: phaseBApiClient },
+    '../utils/storage': {
+      SafeStorage: { getItemAsync: async () => null, setItemAsync: async () => {}, deleteItemAsync: async () => {} },
+    },
+    './useAuthStore': { useAuthStore: { getState: () => ({ isAuthenticated: false, isGuest: true }) } },
+    './useSettingsStore': { isDemoFallbackAllowed: () => false },
+    '../utils/analytics': { Analytics: { logEvent: () => {} } },
+    '../utils/mock-data': { MOCK_TRANSIT_ENV: { stops: [] } },
+    '../utils/locationSearch': phaseBLocSearch,
+  });
+  searchStoreMod.clearSearchMemoryCache();
+  searchStoreMod.useSearchStore.getState().setQuery('Wuse II, Abuja');
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(searchStoreMod.useSearchStore.getState().serviceAreaStatus, 'outside_service_area');
+  assert.match(searchStoreMod.useSearchStore.getState().serviceAreaMessage || '', /Lagos State only/i);
+  assert.deepEqual(searchStoreMod.useSearchStore.getState().suggestions, []);
+
+  // 5. Source guards: MapPinPickerModal blocks confirmation for outside-area or still-resolving pins,
+  //    DestinationSearchScreen & HomeDashboardScreen block confirming outside-area results,
+  //    RouteSelectionScreen renders a dedicated Outside Lagos Service Area state,
+  //    and frontend never duplicates Lagos polygon coordinates client-side.
+  const pinModalSrc = fs.readFileSync(
+    path.join(FRONTEND_ROOT, 'src/components/map/MapPinPickerModal.tsx'),
+    'utf8'
+  );
+  assert.match(pinModalSrc, /!res\.inServiceArea/);
+  assert.match(pinModalSrc, /outsideAreaMessage \|\|\s*isResolvingPin/);
+  assert.match(pinModalSrc, /disabled=\{[\s\S]*outsideAreaMessage[\s\S]*isResolvingPin/);
+  assert.doesNotMatch(pinModalSrc, /lagos_state_adm1\.geojson|pointInPolygon/i);
+
+  const destSrc = fs.readFileSync(
+    path.join(FRONTEND_ROOT, 'src/screens/search/DestinationSearchScreen.tsx'),
+    'utf8'
+  );
+  assert.match(destSrc, /serviceAreaStatus === 'outside_service_area'/);
+  assert.match(destSrc, /Outside Lagos service area/);
+  assert.match(destSrc, /result\.service_area_status === 'outside_service_area'/);
+
+  const homeSrc = fs.readFileSync(
+    path.join(FRONTEND_ROOT, 'src/screens/dashboard/HomeDashboardScreen.tsx'),
+    'utf8'
+  );
+  assert.match(homeSrc, /serviceAreaStatus === 'outside_service_area'/);
+  assert.match(homeSrc, /Outside Lagos service area/);
+
+  const routeSelSrc = fs.readFileSync(
+    path.join(FRONTEND_ROOT, 'src/screens/routing/RouteSelectionScreen.tsx'),
+    'utf8'
+  );
+  assert.match(routeSelSrc, /case 'outside_service_area':/);
+  assert.match(routeSelSrc, /Outside Lagos Service Area/);
+});
+
+

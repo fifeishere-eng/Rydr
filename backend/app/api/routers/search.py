@@ -12,9 +12,27 @@ from app.schemas.search import (
 )
 from app.services.search.pipeline import SearchPipeline
 from app.services.auth_service import AuthService
+from app.services.service_area import STATUS_INVALID_COORDINATES, validate_service_area_point
 from typing import List, Optional
 
 router = APIRouter(prefix="/search", tags=["Search"])
+
+
+def _validate_optional_bias_coords(lat: Optional[float], lng: Optional[float]) -> None:
+    if lat is None and lng is None:
+        return
+    if lat is None or lng is None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": STATUS_INVALID_COORDINATES,
+                "status": STATUS_INVALID_COORDINATES,
+                "message": "Both latitude and longitude must be provided together.",
+            },
+        )
+    check = validate_service_area_point(lat, lng)
+    if check.status == STATUS_INVALID_COORDINATES:
+        raise HTTPException(status_code=422, detail=check.to_dict())
 
 
 def get_user_id(current_user: dict, db: Session) -> str:
@@ -41,6 +59,7 @@ def search_destinations(
     current_user: Optional[dict] = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
+    _validate_optional_bias_coords(lat, lng)
     user_id = get_optional_user_id(current_user, db)
     pipeline = SearchPipeline(db)
     response = pipeline.execute(q, user_id, lat=lat, lng=lng)
@@ -57,6 +76,7 @@ def resolve_address(
     current_user: Optional[dict] = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
+    _validate_optional_bias_coords(lat, lng)
     user_id = get_optional_user_id(current_user, db)
     pipeline = SearchPipeline(db)
     response = pipeline.resolve_address(
@@ -77,9 +97,17 @@ def reverse_geocode_location(
     current_user: Optional[dict] = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
+    check = validate_service_area_point(lat, lng)
+    if check.status == STATUS_INVALID_COORDINATES:
+        raise HTTPException(status_code=422, detail=check.to_dict())
     pipeline = SearchPipeline(db)
     result = pipeline.reverse_geocode(lat, lng)
-    return BaseResponse(success=True, message="Location resolved", data=result)
+    msg = (
+        result.service_area_message
+        if not result.in_service_area and result.service_area_message
+        else "Location resolved"
+    )
+    return BaseResponse(success=True, message=msg, data=result)
 
 
 @router.get("/popular", response_model=BaseResponse[List[SearchResult]])

@@ -22,15 +22,55 @@ interface FirebaseAuthExtendedExports {
   getReactNativePersistence?: (storage: FirebaseReactNativeStorageAdapter) => Persistence;
   indexedDBLocalPersistence?: Persistence;
   browserLocalPersistence?: Persistence;
-  signInWithPopup?: (auth: Auth, provider: firebaseAuth.AuthProvider) => Promise<firebaseAuth.UserCredential>;
-  signInWithRedirect?: (auth: Auth, provider: firebaseAuth.AuthProvider) => Promise<never>;
-  getRedirectResult?: (auth: Auth) => Promise<firebaseAuth.UserCredential | null>;
+  browserSessionPersistence?: Persistence;
+  browserPopupRedirectResolver?: firebaseAuth.PopupRedirectResolver;
+  signInWithPopup?: (
+    auth: Auth,
+    provider: firebaseAuth.AuthProvider,
+    resolver?: firebaseAuth.PopupRedirectResolver
+  ) => Promise<firebaseAuth.UserCredential>;
+  signInWithRedirect?: (
+    auth: Auth,
+    provider: firebaseAuth.AuthProvider,
+    resolver?: firebaseAuth.PopupRedirectResolver
+  ) => Promise<never>;
+  getRedirectResult?: (
+    auth: Auth,
+    resolver?: firebaseAuth.PopupRedirectResolver
+  ) => Promise<firebaseAuth.UserCredential | null>;
 }
 
 const authExtended = firebaseAuth as unknown as FirebaseAuthExtendedExports;
 
 let cachedApp: FirebaseApp | null = null;
 let cachedAuth: Auth | null = null;
+let lastInitError: string | null = null;
+
+function getFirebaseErrorCode(error: unknown): string {
+  return typeof error === 'object' && error !== null ? String((error as any).code || '') : '';
+}
+
+function logFirebaseAuthDiagnostic(
+  operation: string,
+  error: unknown,
+  extra: Record<string, unknown> = {}
+): void {
+  const isDev = typeof __DEV__ !== 'undefined' && Boolean(__DEV__);
+  if (!isDev) return;
+  const code = getFirebaseErrorCode(error) || 'unknown';
+  const snapshot = getEnvSnapshot();
+  // Never log passwords, email addresses, tokens, or API keys.
+  console.warn(`[FirebaseAuth] ${operation} failed`, {
+    operation,
+    code,
+    platform: customDeps?.isWeb !== undefined ? (customDeps.isWeb ? 'web' : 'native') : Platform.OS,
+    projectId: snapshot.config.projectId,
+    configured: snapshot.configured,
+    missingRequiredKeys: snapshot.missingRequiredKeys,
+    validationErrors: snapshot.validationErrors,
+    ...extra,
+  });
+}
 
 function mapFirebaseUser(user: FirebaseUser, idToken: string, fallbackProvider = 'password'): FirebaseAuthSessionResult {
   const primaryProvider = user.providerData?.[0]?.providerId || fallbackProvider;
@@ -43,8 +83,8 @@ function mapFirebaseUser(user: FirebaseUser, idToken: string, fallbackProvider =
   };
 }
 
-export function getFriendlyFirebaseAuthError(error: unknown): string {
-  const code = typeof error === 'object' && error !== null ? String((error as any).code || '') : '';
+export function getFriendlyFirebaseAuthError(error: unknown, operation?: string): string {
+  const code = getFirebaseErrorCode(error);
   switch (code) {
     case 'auth/invalid-email':
       return 'Please enter a valid email address.';
@@ -65,6 +105,18 @@ export function getFriendlyFirebaseAuthError(error: unknown): string {
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
       return 'Google sign-in window was closed before completing authentication.';
+    case 'auth/popup-blocked':
+      return 'Your browser blocked the Google sign-in window. Allow popups for Rydr and try again.';
+    case 'auth/unauthorized-domain':
+      return 'This app domain is not authorized for Firebase sign-in. Add this host under Firebase Console -> Authentication -> Settings -> Authorized domains.';
+    case 'auth/operation-not-allowed':
+      return 'This sign-in method is not enabled in Firebase Console for this project.';
+    case 'auth/operation-not-supported-in-this-environment':
+      return 'This sign-in method is not supported in the current browser or environment.';
+    case 'auth/argument-error':
+      return operation === 'signInWithGoogle'
+        ? 'Google sign-in could not start because Firebase Auth popup/redirect configuration was invalid. Refresh the app and try again.'
+        : 'Authentication could not start due to an invalid Firebase Auth argument. Please refresh the app and try again.';
     case 'auth/user-token-expired':
     case 'auth/requires-recent-login':
       return 'Your session expired. Please sign in again.';
@@ -101,6 +153,7 @@ export function configureFirebaseAuthServiceForTesting(deps: FirebaseAuthService
   if (!deps) {
     cachedApp = null;
     cachedAuth = null;
+    lastInitError = null;
   }
 }
 
@@ -110,10 +163,16 @@ function getEnvSnapshot(): FirebaseEnvironmentSnapshot {
 
 export function ensureFirebaseAuthInitialized(): Auth | null {
   if (customDeps?.authOverride !== undefined) {
+    lastInitError = null;
     return customDeps.authOverride;
   }
   const snapshot = getEnvSnapshot();
   if (!snapshot.configured) {
+    if (snapshot.validationErrors.length > 0) {
+      lastInitError = `Firebase configuration is invalid: ${snapshot.validationErrors.join(' ')}`;
+    } else {
+      lastInitError = null;
+    }
     return null;
   }
 
@@ -121,14 +180,27 @@ export function ensureFirebaseAuthInitialized(): Auth | null {
     return cachedAuth;
   }
 
-  cachedApp = getApps().length > 0 ? getApp() : initializeApp(snapshot.config);
-
   const isWeb = customDeps?.isWeb ?? Platform.OS === 'web';
-  const adapter =
-    customDeps?.storageAdapter ?? createSafeFirebaseStorageAdapter(SafeStorage, { isWeb });
+  try {
+    cachedApp = getApps().length > 0 ? getApp() : initializeApp(snapshot.config);
+  } catch (appErr) {
+    lastInitError = `Firebase app initialization failed: ${getFriendlyFirebaseAuthError(appErr, 'initializeApp')}`;
+    logFirebaseAuthDiagnostic('initializeApp', appErr);
+    return null;
+  }
 
   try {
     if (!isWeb && typeof authExtended.getReactNativePersistence === 'function') {
+      const adapter =
+        customDeps?.storageAdapter ?? createSafeFirebaseStorageAdapter(SafeStorage, { isWeb: false });
+      if (
+        !adapter ||
+        typeof adapter.getItem !== 'function' ||
+        typeof adapter.setItem !== 'function' ||
+        typeof adapter.removeItem !== 'function'
+      ) {
+        throw new Error('React Native Firebase persistence adapter is invalid.');
+      }
       cachedAuth = firebaseAuth.initializeAuth(cachedApp, {
         persistence: authExtended.getReactNativePersistence(adapter),
       });
@@ -140,16 +212,35 @@ export function ensureFirebaseAuthInitialized(): Auth | null {
       if (authExtended.browserLocalPersistence) {
         webPersistences.push(authExtended.browserLocalPersistence);
       }
-      cachedAuth =
-        webPersistences.length > 0
-          ? firebaseAuth.initializeAuth(cachedApp, { persistence: webPersistences })
-          : firebaseAuth.getAuth(cachedApp);
+      if (authExtended.browserSessionPersistence) {
+        webPersistences.push(authExtended.browserSessionPersistence);
+      }
+      const popupRedirectResolver = authExtended.browserPopupRedirectResolver;
+      if (webPersistences.length > 0) {
+        cachedAuth = firebaseAuth.initializeAuth(cachedApp, {
+          persistence: webPersistences,
+          ...(popupRedirectResolver ? { popupRedirectResolver } : {}),
+        });
+      } else {
+        cachedAuth = firebaseAuth.getAuth(cachedApp);
+      }
     } else {
       cachedAuth = firebaseAuth.getAuth(cachedApp);
     }
-  } catch {
-    // Handles Fast Refresh / previously initialized FirebaseAuth instance cleanly.
-    cachedAuth = firebaseAuth.getAuth(cachedApp);
+    lastInitError = null;
+  } catch (initErr) {
+    const code = getFirebaseErrorCode(initErr);
+    if (code === 'auth/already-initialized') {
+      // Handles Fast Refresh / previously initialized FirebaseAuth instance cleanly.
+      cachedAuth = firebaseAuth.getAuth(cachedApp);
+      lastInitError = null;
+    } else {
+      lastInitError = `Firebase Auth initialization failed: ${getFriendlyFirebaseAuthError(initErr, 'initializeAuth')}`;
+      logFirebaseAuthDiagnostic('initializeAuth', initErr, {
+        hasPopupRedirectResolver: Boolean(authExtended.browserPopupRedirectResolver),
+      });
+      return null;
+    }
   }
 
   return cachedAuth;
@@ -158,12 +249,23 @@ export function ensureFirebaseAuthInitialized(): Auth | null {
 function requireConfiguredAuth(): Auth {
   const auth = ensureFirebaseAuthInitialized();
   if (!auth) {
-    const missing = getEnvSnapshot().missingRequiredKeys.join(', ');
+    if (lastInitError) {
+      throw new Error(lastInitError);
+    }
+    const snapshot = getEnvSnapshot();
+    const missing = snapshot.missingRequiredKeys.join(', ');
     throw new Error(
       `Firebase Authentication is not configured (${missing || 'missing EXPO_PUBLIC_FIREBASE_* values'}).`
     );
   }
   return auth;
+}
+
+export interface GoogleSignInStatus {
+  platform: 'web' | 'native';
+  supported: boolean;
+  reason?: string;
+  missingNativeKeys: string[];
 }
 
 export const firebaseAuthService = {
@@ -176,6 +278,54 @@ export const firebaseAuthService = {
     return getEnvSnapshot().missingRequiredKeys;
   },
 
+  getInitializationError(): string | null {
+    return lastInitError;
+  },
+
+  getGoogleSignInStatus(): GoogleSignInStatus {
+    const isWeb = customDeps?.isWeb ?? Platform.OS === 'web';
+    const snapshot = getEnvSnapshot();
+    if (!snapshot.configured) {
+      return {
+        platform: isWeb ? 'web' : 'native',
+        supported: false,
+        reason: lastInitError || 'Firebase Authentication is not configured.',
+        missingNativeKeys: [],
+      };
+    }
+    if (isWeb) {
+      const hasWebPopup =
+        typeof authExtended.signInWithPopup === 'function' &&
+        Boolean(authExtended.browserPopupRedirectResolver);
+      return {
+        platform: 'web',
+        supported: hasWebPopup,
+        ...(hasWebPopup
+          ? {}
+          : { reason: 'Firebase web popup/redirect resolver is unavailable in this environment.' }),
+        missingNativeKeys: [],
+      };
+    }
+    const missingNativeKeys: string[] = [];
+    const { iosClientId, androidClientId, webClientId } = snapshot.googleOAuth;
+    if (Platform.OS === 'ios' && !iosClientId && !webClientId) {
+      missingNativeKeys.push('EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID');
+    } else if (Platform.OS !== 'ios' && !androidClientId && !webClientId) {
+      missingNativeKeys.push('EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID');
+    }
+    return {
+      platform: 'native',
+      supported: missingNativeKeys.length === 0,
+      ...(missingNativeKeys.length > 0
+        ? {
+            reason:
+              'Native Google Sign-In requires Google OAuth client IDs in frontend/.env.',
+          }
+        : {}),
+      missingNativeKeys,
+    };
+  },
+
   async signUpWithEmail(
     email: string,
     password: string,
@@ -184,10 +334,16 @@ export const firebaseAuthService = {
     if (customDeps?.signUpWithEmailFn) {
       return customDeps.signUpWithEmailFn(email, password, fullName);
     }
+    if (typeof email !== 'string' || !email.trim()) {
+      throw new Error('Please enter a valid email address.');
+    }
+    if (typeof password !== 'string' || password.length < 6) {
+      throw new Error('Password must be at least 6 characters.');
+    }
     try {
       const auth = requireConfiguredAuth();
       const cleanedEmail = email.trim();
-      const cleanedName = fullName.trim();
+      const cleanedName = typeof fullName === 'string' ? fullName.trim() : '';
       const credential = await firebaseAuth.createUserWithEmailAndPassword(
         auth,
         cleanedEmail,
@@ -206,7 +362,8 @@ export const firebaseAuthService = {
         'password'
       );
     } catch (err) {
-      throw new Error(getFriendlyFirebaseAuthError(err));
+      logFirebaseAuthDiagnostic('signUpWithEmail', err);
+      throw new Error(getFriendlyFirebaseAuthError(err, 'signUpWithEmail'));
     }
   },
 
@@ -214,13 +371,20 @@ export const firebaseAuthService = {
     if (customDeps?.signInWithEmailFn) {
       return customDeps.signInWithEmailFn(email, password);
     }
+    if (typeof email !== 'string' || !email.trim()) {
+      throw new Error('Please enter a valid email address.');
+    }
+    if (typeof password !== 'string' || !password) {
+      throw new Error('Please enter your password.');
+    }
     try {
       const auth = requireConfiguredAuth();
       const credential = await firebaseAuth.signInWithEmailAndPassword(auth, email.trim(), password);
       const idToken = await credential.user.getIdToken();
       return mapFirebaseUser(credential.user, idToken, 'password');
     } catch (err) {
-      throw new Error(getFriendlyFirebaseAuthError(err));
+      logFirebaseAuthDiagnostic('signInWithEmail', err);
+      throw new Error(getFriendlyFirebaseAuthError(err, 'signInWithEmail'));
     }
   },
 
@@ -236,11 +400,14 @@ export const firebaseAuthService = {
       provider.addScope('profile');
 
       if (isWeb) {
-        if (typeof authExtended.signInWithPopup !== 'function') {
-          throw new Error('Google web sign-in popup strategy is unavailable in this environment.');
+        const resolver = authExtended.browserPopupRedirectResolver;
+        if (typeof authExtended.signInWithPopup !== 'function' || !resolver) {
+          throw new Error(
+            'Google web sign-in popup strategy is unavailable in this environment.'
+          );
         }
         try {
-          const result = await authExtended.signInWithPopup(auth, provider);
+          const result = await authExtended.signInWithPopup(auth, provider, resolver);
           const idToken = await result.user.getIdToken();
           return mapFirebaseUser(result.user, idToken, 'google.com');
         } catch (popupErr: any) {
@@ -248,7 +415,7 @@ export const firebaseAuthService = {
             popupErr?.code === 'auth/popup-blocked' &&
             typeof authExtended.signInWithRedirect === 'function'
           ) {
-            await authExtended.signInWithRedirect(auth, provider);
+            return await authExtended.signInWithRedirect(auth, provider, resolver);
           }
           throw popupErr;
         }
@@ -268,7 +435,10 @@ export const firebaseAuthService = {
       const idToken = await userCredential.user.getIdToken();
       return mapFirebaseUser(userCredential.user, idToken, 'google.com');
     } catch (err) {
-      throw new Error(getFriendlyFirebaseAuthError(err));
+      logFirebaseAuthDiagnostic('signInWithGoogle', err, {
+        hasPopupRedirectResolver: Boolean(authExtended.browserPopupRedirectResolver),
+      });
+      throw new Error(getFriendlyFirebaseAuthError(err, 'signInWithGoogle'));
     }
   },
 
@@ -276,11 +446,15 @@ export const firebaseAuthService = {
     if (customDeps?.sendPasswordResetFn) {
       return customDeps.sendPasswordResetFn(email);
     }
+    if (typeof email !== 'string' || !email.trim()) {
+      throw new Error('Please enter a valid email address.');
+    }
     try {
       const auth = requireConfiguredAuth();
       await firebaseAuth.sendPasswordResetEmail(auth, email.trim());
     } catch (err) {
-      throw new Error(getFriendlyFirebaseAuthError(err));
+      logFirebaseAuthDiagnostic('sendPasswordReset', err);
+      throw new Error(getFriendlyFirebaseAuthError(err, 'sendPasswordReset'));
     }
   },
 
@@ -319,11 +493,20 @@ export const firebaseAuthService = {
       await (auth as any).authStateReady();
     }
 
-    if (!auth.currentUser && (customDeps?.isWeb ?? Platform.OS === 'web') && typeof authExtended.getRedirectResult === 'function') {
+    const isWeb = customDeps?.isWeb ?? Platform.OS === 'web';
+    const resolver = authExtended.browserPopupRedirectResolver;
+    if (
+      !auth.currentUser &&
+      isWeb &&
+      typeof authExtended.getRedirectResult === 'function' &&
+      resolver
+    ) {
       try {
-        await authExtended.getRedirectResult(auth);
-      } catch {
-        // Ignore stale redirect errors on cold load
+        await authExtended.getRedirectResult(auth, resolver);
+      } catch (redirectErr) {
+        logFirebaseAuthDiagnostic('getRedirectResult', redirectErr, {
+          hasPopupRedirectResolver: Boolean(resolver),
+        });
       }
     }
 

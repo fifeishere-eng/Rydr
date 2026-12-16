@@ -165,6 +165,32 @@ test('2. Departure time Lagos WAT formatting, labels, and all 4 empty/error clas
   });
   assert.equal(c2.failureReason, 'no_connecting_route');
 
+  // (2b) Explicit missing route at late night must NEVER be misclassified as no_scheduled_service
+  const c2Night = departureTime.classifyEmptyRouteResponse({
+    dataSource: 'live_graph',
+    emptyReason: 'no_connecting_route',
+    serverMessage: 'No connecting public transit route currently exists between these selected locations.',
+    departureIso: '2026-12-07T23:45:00+01:00',
+  });
+  assert.equal(c2Night.failureReason, 'no_connecting_route');
+
+  // (2c) Unavailable graph vs unverified corridor data are distinct from missing/closed routes
+  const cUnavail = departureTime.classifyEmptyRouteResponse({
+    dataSource: 'unavailable',
+    emptyReason: 'graph_unavailable',
+    serverMessage: 'Transit routing data is temporarily unavailable.',
+    departureIso: '2026-12-07T10:00:00+01:00',
+  });
+  assert.equal(cUnavail.failureReason, 'graph_unavailable');
+
+  const cUnverified = departureTime.classifyEmptyRouteResponse({
+    dataSource: 'live_graph',
+    emptyReason: 'transit_data_unverified',
+    serverMessage: 'Transit data for this corridor is currently unverified or under review.',
+    departureIso: '2026-12-07T10:00:00+01:00',
+  });
+  assert.equal(cUnverified.failureReason, 'transit_data_unverified');
+
   // (3) Backend HTTP 500 error
   const c3 = departureTime.classifyRoutingRequestError({
     response: { status: 500, data: { message: 'Graph snapshot corrupt' } },
@@ -173,9 +199,10 @@ test('2. Departure time Lagos WAT formatting, labels, and all 4 empty/error clas
   assert.equal(c3.httpStatus, 500);
   assert.equal(c3.message, 'Graph snapshot corrupt');
 
-  // (4) Network connectivity failure (no response)
+  // (4) Transport failure when navigator.onLine is unavailable -> service_unreachable (not blindly offline)
   const c4 = departureTime.classifyRoutingRequestError({ message: 'Network Error' });
-  assert.equal(c4.failureReason, 'network_error');
+  assert.equal(c4.failureReason, 'service_unreachable');
+  assert.equal(c4.isOffline, false);
 
   // (5) Aborted/canceled request must NOT trigger an error state
   const c5 = departureTime.classifyRoutingRequestError({ code: 'ERR_CANCELED', name: 'CanceledError' });
@@ -238,12 +265,134 @@ test('3. RoutingRepository forwards AbortSignal and classifies canceled, network
   });
   assert.equal(resCancel.failureReason, 'canceled');
 
-  // Network failure returns failureReason === 'network_error'
+  // Transport failure without confirmed offline state -> service_unreachable (not blindly offline)
   nextBehavior = async () => {
     throw new Error('Network Error');
   };
   const resNet = await repo.generateRoutes(6.6018, 3.3515, 'lag-vi');
-  assert.equal(resNet.failureReason, 'network_error');
+  assert.equal(resNet.failureReason, 'service_unreachable');
+
+  // rerouteJourney() preserves all explicit backend empty classifications & metadata consistently
+  nextBehavior = async () => ({
+    data: {
+      success: false,
+      message: 'No scheduled transit services are operating from your current location at this time.',
+      data: {
+        journeys: [],
+        data_source: 'live_graph',
+        graph_snapshot_version: 'snap_123',
+        empty_reason: 'no_scheduled_service',
+        service_window_hint: '05:30–22:00 WAT',
+        next_service_departure_time: '2026-12-08T05:30:00+01:00',
+      },
+    },
+  });
+  const rerouteSched = await repo.rerouteJourney({
+    currentLat: 6.5095,
+    currentLng: 3.3711,
+    destStopId: 'lag-vi',
+    previousJourneyId: 'j-prev-1',
+    departureTime: '2026-12-07T23:45:00+01:00',
+  });
+  assert.equal(rerouteSched.dataSource, 'live_graph');
+  assert.equal(rerouteSched.failureReason, 'no_scheduled_service');
+  assert.equal(rerouteSched.serviceWindowHint, '05:30–22:00 WAT');
+  assert.equal(rerouteSched.nextServiceDepartureTime, '2026-12-08T05:30:00+01:00');
+  assert.equal(rerouteSched.graphSnapshotVersion, 'snap_123');
+
+  nextBehavior = async () => ({
+    data: {
+      success: false,
+      message: 'No supported boarding or alighting stop is close enough to reroute.',
+      data: {
+        journeys: [],
+        data_source: 'live_graph',
+        empty_reason: 'no_nearby_transit_stop',
+        coverage_detail: { missing_side: 'origin', origin_nearest_stop: 'Ojota New Garage' },
+      },
+    },
+  });
+  const rerouteCov = await repo.rerouteJourney({
+    currentLat: 6.6172,
+    currentLng: 3.3847,
+    destStopId: 'lag-cms',
+    previousJourneyId: 'j-prev-2',
+    departureTime: '2026-12-07T10:00:00+01:00',
+  });
+  assert.equal(rerouteCov.dataSource, 'live_graph');
+  assert.equal(rerouteCov.failureReason, 'no_nearby_transit_stop');
+  assert.equal(rerouteCov.coverageDetail.missing_side, 'origin');
+
+  nextBehavior = async () => ({
+    data: {
+      success: false,
+      message: 'Transit data along this reroute corridor is currently unverified or under review.',
+      data: {
+        journeys: [],
+        data_source: 'live_graph',
+        empty_reason: 'transit_data_unverified',
+      },
+    },
+  });
+  const rerouteUnverified = await repo.rerouteJourney({
+    currentLat: 6.5502,
+    currentLng: 3.36,
+    destStopId: 's2',
+    previousJourneyId: 'j-prev-3',
+    departureTime: '2026-12-07T10:00:00+01:00',
+  });
+  assert.equal(rerouteUnverified.dataSource, 'live_graph');
+  assert.equal(rerouteUnverified.failureReason, 'transit_data_unverified');
+
+  nextBehavior = async () => ({
+    data: {
+      success: false,
+      message: 'Transit routing data is temporarily unavailable for rerouting.',
+      data: {
+        journeys: [],
+        data_source: 'unavailable',
+        empty_reason: 'graph_unavailable',
+      },
+    },
+  });
+  const rerouteUnavail = await repo.rerouteJourney({
+    currentLat: 6.5095,
+    currentLng: 3.3711,
+    destStopId: 'lag-vi',
+    previousJourneyId: 'j-prev-4',
+    departureTime: '2026-12-07T10:00:00+01:00',
+  });
+  assert.equal(rerouteUnavail.dataSource, 'unavailable');
+  assert.equal(rerouteUnavail.failureReason, 'graph_unavailable');
+
+  // Reroute HTTP 500 error & AbortSignal cancellation
+  nextBehavior = async () => {
+    const err = new Error('Server error');
+    err.response = { status: 503, data: { message: 'Upstream busy' } };
+    throw err;
+  };
+  const reroute503 = await repo.rerouteJourney({
+    currentLat: 6.5095,
+    currentLng: 3.3711,
+    destStopId: 'lag-vi',
+    previousJourneyId: 'j-prev-5',
+  });
+  assert.equal(reroute503.failureReason, 'backend_error');
+  assert.equal(reroute503.httpStatus, 503);
+
+  nextBehavior = async () => {
+    const err = new Error('canceled');
+    err.code = 'ERR_CANCELED';
+    throw err;
+  };
+  const rerouteCancel = await repo.rerouteJourney({
+    currentLat: 6.5095,
+    currentLng: 3.3711,
+    destStopId: 'lag-vi',
+    previousJourneyId: 'j-prev-6',
+    signal: ac.signal,
+  });
+  assert.equal(rerouteCancel.failureReason, 'canceled');
 });
 
 test('4. LocationQualityEvaluator accepts Chrome geolocation overrides (accuracy === 0) and Oshodi coordinates', () => {
@@ -387,4 +536,195 @@ test('7. Web Geolocation error codes classify distinctly into DENIED, UNAVAILABL
   assert.equal(timeout.kind, 'TIMEOUT');
   assert.notEqual(denied.message, unavailable.message);
   assert.notEqual(unavailable.message, timeout.message);
+});
+
+test('8. P1 shuttle styling, honest verification labels, and interchange view-model mapping', () => {
+  const themeMod = loadTsModule('src/constants/theme.ts');
+  const mapStylesMod = loadTsModule('src/components/map/mapStyles.ts');
+  const vmMod = loadTsModule('src/viewmodels/RouteCardViewModel.ts');
+
+  // Shuttle mode styling present in theme and MapLibre mapStyles
+  assert.equal(themeMod.MODE_COLORS.shuttle.label, 'Shuttle');
+  assert.equal(themeMod.MODE_COLORS.shuttle.short, 'Shuttle');
+  const shuttleMapStyle = mapStylesMod.getModeMapStyle('shuttle');
+  assert.equal(shuttleMapStyle.label, 'Shuttle');
+  assert.equal(shuttleMapStyle.isWalk, false);
+
+  // Honest verification labels: community_submitted / estimated NEVER display Verified
+  const comm = vmMod.getVerificationDisplay('community_submitted');
+  assert.equal(comm.label, 'Community-Submitted');
+  assert.equal(comm.isVerified, false);
+
+  const est = vmMod.getVerificationDisplay('estimated');
+  assert.equal(est.label, 'Estimated');
+  assert.equal(est.isVerified, false);
+
+  const unv = vmMod.getVerificationDisplay('unverified');
+  assert.equal(unv.label, 'Unverified');
+  assert.equal(unv.isVerified, false);
+
+  const ver = vmMod.getVerificationDisplay('verified');
+  assert.equal(ver.label, 'Verified');
+  assert.equal(ver.isVerified, true);
+
+  // RouteCardViewModel maps verificationStatus and deduplicated interchangeNames
+  const vm = vmMod.RouteCardViewModelMapper.fromDomain({
+    id: 'j-p1-1',
+    summary: 'Ikeja City Mall -> Ikeja Bus Terminal',
+    departure_time: '2026-12-07T10:00:00+01:00',
+    arrival_time: '2026-12-07T10:25:00+01:00',
+    metrics: [],
+    badges: [],
+    timeline: [{ mode: 'keke', duration_minutes: 10 }, { mode: 'brt', duration_minutes: 15 }],
+    legs: [
+      {
+        mode: 'keke',
+        start_name: 'Alausa / Ikeja City Mall',
+        end_name: 'Ikeja Bus Terminal',
+        start_lat: 6.6144,
+        start_lng: 3.3578,
+        end_lat: 6.6018,
+        end_lng: 3.3515,
+        departure_time: '2026-12-07T10:00:00+01:00',
+        arrival_time: '2026-12-07T10:10:00+01:00',
+        duration_minutes: 10,
+        distance_meters: 1500,
+        polyline: null,
+        route_id: 'keke-alausa-ikeja',
+        operator: 'Local Keke Napep Operators',
+        wait_time_minutes: 2,
+        fare_estimate: 200,
+        verification_status: 'community_submitted',
+      },
+      {
+        mode: 'brt',
+        start_name: 'Ikeja Bus Terminal',
+        end_name: 'Oshodi Transport Interchange',
+        start_lat: 6.6018,
+        start_lng: 3.3515,
+        end_lat: 6.5568,
+        end_lng: 3.3488,
+        departure_time: '2026-12-07T10:10:00+01:00',
+        arrival_time: '2026-12-07T10:25:00+01:00',
+        duration_minutes: 15,
+        distance_meters: 5200,
+        polyline: null,
+        route_id: 'danfo-berger-oshodi',
+        operator: 'LAMATA',
+        wait_time_minutes: 4,
+        fare_estimate: 200,
+        verification_status: 'estimated',
+        interchange_hub: {
+          stop_id: 'lag-ikeja',
+          stop_name: 'Ikeja Bus Terminal',
+          is_interchange: true,
+          transfer_tip: 'Walk to Ikeja Underbridge bus bay',
+        },
+        transfer_tip: 'Walk to Ikeja Underbridge bus bay',
+      },
+    ],
+    total_duration_minutes: 25,
+    total_walking_meters: 120,
+    total_fare: 400,
+    number_of_transfers: 1,
+    confidence_score: 0.74,
+    explanation: 'Mixed verification sources',
+    verification_status: 'mixed',
+    provenance: {
+      interchanges: [{ stop_id: 'lag-ikeja', stop_name: 'Ikeja Bus Terminal' }],
+    },
+    generated_at: '2026-12-07T09:59:00+01:00',
+    expires_at: '2099-12-07T10:00:00+01:00',
+    graph_snapshot_version: 'snap-p1',
+    routing_algorithm_version: 'v2',
+  });
+
+  assert.equal(vm.verificationStatus, 'mixed');
+  assert.deepEqual(vm.interchangeNames, ['Ikeja Bus Terminal']);
+
+  // RouteCard.tsx source must never hardcode misleading 'Verified transit route' solely from geometry_source
+  const routeCardSrc = fs.readFileSync(
+    path.join(FRONTEND_ROOT, 'src/components/routing/RouteCard.tsx'),
+    'utf8'
+  );
+  assert.ok(!routeCardSrc.includes('Verified transit route'));
+  assert.ok(routeCardSrc.includes('getVerificationDisplay'));
+  assert.ok(routeCardSrc.includes('transferCueText'));
+});
+
+test('Stage 1C: classifyRoutingRequestError distinguishes genuine offline, timeouts, CORS/gateway failures, and HTTP 502/504', () => {
+  const origDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const setNav = (val) => {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: val,
+      configurable: true,
+      writable: true,
+    });
+  };
+
+  try {
+    // 1. Genuine offline (navigator.onLine === false)
+    setNav({ onLine: false });
+    const offline = departureTime.classifyRoutingRequestError({
+      code: 'ERR_NETWORK',
+      message: 'Network Error',
+    });
+    assert.equal(offline.failureReason, 'network_error');
+    assert.equal(offline.isOffline, true);
+    assert.match(offline.message, /no internet connection/i);
+
+    // 2. Request timeout while online (ECONNABORTED) -> timeout_error, NOT offline
+    setNav({ onLine: true });
+    const timeoutOnline = departureTime.classifyRoutingRequestError({
+      code: 'ECONNABORTED',
+      message: 'timeout of 15000ms exceeded',
+    });
+    assert.equal(timeoutOnline.failureReason, 'timeout_error');
+    assert.equal(timeoutOnline.isOffline, false);
+    assert.match(timeoutOnline.message, /timed out/i);
+
+    // 3. CORS-less 502/504 or DNS/TLS ERR_NETWORK while browser online -> service_unreachable, NOT offline
+    const corsOrGatewayOnline = departureTime.classifyRoutingRequestError({
+      code: 'ERR_NETWORK',
+      message: 'Network Error',
+    });
+    assert.equal(corsOrGatewayOnline.failureReason, 'service_unreachable');
+    assert.equal(corsOrGatewayOnline.isOffline, false);
+    assert.doesNotMatch(corsOrGatewayOnline.message, /no internet connection/i);
+
+    // 4. HTTP 502 / 504 with CORS -> backend_error
+    for (const status of [502, 504]) {
+      const gw = departureTime.classifyRoutingRequestError({
+        code: 'ERR_BAD_RESPONSE',
+        message: `Request failed with status code ${status}`,
+        response: { status },
+      });
+      assert.equal(gw.failureReason, 'backend_error');
+      assert.equal(gw.httpStatus, status);
+      assert.equal(gw.isOffline, false);
+    }
+
+    // 5. Native timeout (navigator === undefined) -> still timeout_error, NOT network_error
+    setNav(undefined);
+    const nativeTimeout = departureTime.classifyRoutingRequestError({
+      code: 'ETIMEDOUT',
+      message: 'ETIMEDOUT',
+    });
+    assert.equal(nativeTimeout.failureReason, 'timeout_error');
+    assert.equal(nativeTimeout.isOffline, false);
+  } finally {
+    if (origDescriptor) {
+      Object.defineProperty(globalThis, 'navigator', origDescriptor);
+    }
+  }
+
+  // Verify RouteSelectionScreen maps timeout_error and service_unreachable to dedicated headings
+  const routeScreenSrc = fs.readFileSync(
+    path.join(FRONTEND_ROOT, 'src/screens/routing/RouteSelectionScreen.tsx'),
+    'utf8'
+  );
+  assert.match(routeScreenSrc, /case 'timeout_error':/);
+  assert.match(routeScreenSrc, /Routing Request Timed Out/);
+  assert.match(routeScreenSrc, /case 'service_unreachable':/);
+  assert.match(routeScreenSrc, /Routing Service Unreachable/);
 });

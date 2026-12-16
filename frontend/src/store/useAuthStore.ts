@@ -35,6 +35,7 @@ interface AuthState {
   isInitializing: boolean;
   isLoading: boolean;
   sessionExpired: boolean;
+  authInitError: string | null;
 
   // Actions
   signUpWithEmail: (email: string, password: string, fullName: string) => Promise<void>;
@@ -251,6 +252,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
     isInitializing: true,
     isLoading: false,
     sessionExpired: false,
+    authInitError: null,
 
     signUpWithEmail: async (email, password, fullName) => {
       set({ isLoading: true });
@@ -557,6 +559,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
 
         if (firebaseAuthService.isConfigured()) {
           const restoredSession = await firebaseAuthService.waitForInitialAuthState();
+          const initError = firebaseAuthService.getInitializationError?.() ?? null;
           if (restoredSession?.idToken) {
             await SafeStorage.setItemAsync(USER_TOKEN_STORAGE_KEY, restoredSession.idToken);
 
@@ -581,6 +584,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
               isInitializing: false,
               isLoading: false,
               sessionExpired: false,
+              authInitError: null,
             });
             attachTokenObserver();
 
@@ -621,9 +625,12 @@ export const useAuthStore = create<AuthState>((set, get) => {
             isInitializing: false,
             isLoading: false,
             sessionExpired: false,
+            authInitError: initError,
           });
           return;
         }
+
+        const configInitError = firebaseAuthService.getInitializationError?.() ?? null;
 
         // Firebase env keys absent (e.g. unit tests or unconfigured dev shell)
         if (storedToken && cachedUser && !cachedUser.is_guest) {
@@ -636,6 +643,7 @@ export const useAuthStore = create<AuthState>((set, get) => {
             isInitializing: false,
             isLoading: false,
             sessionExpired: false,
+            authInitError: configInitError,
           });
         } else {
           set({
@@ -647,10 +655,15 @@ export const useAuthStore = create<AuthState>((set, get) => {
             isInitializing: false,
             isLoading: false,
             sessionExpired: false,
+            authInitError: configInitError,
           });
         }
-      } catch {
-        set({ isInitializing: false, isLoading: false });
+      } catch (restoreErr) {
+        const message =
+          restoreErr instanceof Error && restoreErr.message
+            ? restoreErr.message
+            : 'Unable to initialize authentication session.';
+        set({ isInitializing: false, isLoading: false, authInitError: message });
       }
     },
   };

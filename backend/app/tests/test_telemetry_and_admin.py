@@ -56,16 +56,16 @@ def test_admin_cms_endpoints_end_to_end(client, db_session, monkeypatch):
     # Overview & Data Quality & Map Topology
     overview = client.get("/api/v1/admin/overview", headers=admin_headers)
     assert overview.status_code == 200
-    assert overview.json()["data"]["active_stops"] == 24
+    assert overview.json()["data"]["active_stops"] == 54
 
     quality = client.get("/api/v1/admin/quality", headers=admin_headers)
     assert quality.status_code == 200
-    assert quality.json()["data"]["totals"]["stops"] == 24
+    assert quality.json()["data"]["totals"]["stops"] == 54
     assert quality.json()["data"]["issues"]["missing_coordinates_count"] == 0
 
     topo = client.get("/api/v1/admin/map/topology", headers=admin_headers)
     assert topo.status_code == 200
-    assert len(topo.json()["data"]["stops"]) == 24
+    assert len(topo.json()["data"]["stops"]) == 54
     assert len(topo.json()["data"]["edges"]) > 20
 
     # Users CRUD

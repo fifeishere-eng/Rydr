@@ -19,8 +19,8 @@ import { apiClient } from '../../api/client';
 import { SearchResultItem } from '../search/SearchResultItem';
 import { MapPinPickerModal } from '../map/MapPinPickerModal';
 import {
+  classifyApiRequestError,
   formatResultSecondaryLine,
-  isLikelyNetworkOfflineError,
   normalizeSearchResult,
 } from '../../utils/locationSearch';
 
@@ -120,18 +120,32 @@ export const SavedPlaceModal: React.FC<SavedPlaceModalProps> = ({
           params.lng = Number(biasCoords.longitude.toFixed(5));
         }
         const resp = await apiClient.get('/search', { params, signal: controller?.signal });
-        const list = (resp.data?.data?.suggestions || []).map(normalizeSearchResult);
+        const payload = resp.data?.data || {};
+        const list = (payload.suggestions || []).map(normalizeSearchResult);
         setResults(list);
-        setSearchError(null);
+        if (list.length === 0 && payload.service_area_status === 'outside_service_area') {
+          setSearchError(
+            payload.service_area_message ||
+              payload.resolution_note ||
+              'Rydr currently supports saved places within Lagos State only.'
+          );
+        } else {
+          setSearchError(null);
+        }
       } catch (err: any) {
-        if (err?.name === 'AbortError' || err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
+        const classified = classifyApiRequestError(err);
+        if (classified.kind === 'canceled') {
           return;
         }
         setResults([]);
         setSearchError(
-          isLikelyNetworkOfflineError(err)
+          classified.isOffline
             ? 'No internet connection. Drop a pin on the map or reconnect to search.'
-            : 'Unable to search addresses right now. Try picking a location on the map.'
+            : classified.kind === 'request_timeout'
+              ? 'Address search timed out. Try again or pick a location on the map.'
+              : classified.kind === 'server_error' || classified.kind === 'gateway_unavailable'
+                ? 'Rydr hit a temporary server error while searching. Try again or pick a location on the map.'
+                : 'Unable to reach address search right now. Try picking a location on the map.'
         );
       } finally {
         setIsSearching(false);
@@ -163,6 +177,13 @@ export const SavedPlaceModal: React.FC<SavedPlaceModalProps> = ({
   const handleSave = async () => {
     const finalLabel = label.trim() || chosenLocation?.name || '';
     if (!finalLabel || !chosenLocation) return;
+    if (chosenLocation.service_area_status === 'outside_service_area') {
+      setSearchError(
+        chosenLocation.precision_note ||
+          'Rydr currently supports saved places within Lagos State only.'
+      );
+      return;
+    }
     setIsSaving(true);
     try {
       await onSave({
@@ -180,6 +201,12 @@ export const SavedPlaceModal: React.FC<SavedPlaceModalProps> = ({
         busStopId: chosenLocation.is_transit_stop ? chosenLocation.bus_stop_id ?? null : null,
       });
       onClose();
+    } catch (err: any) {
+      setSearchError(
+        err?.response?.data?.message ||
+          err?.message ||
+          'Could not save this place. Ensure the pin is inside Lagos State.'
+      );
     } finally {
       setIsSaving(false);
     }

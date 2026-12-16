@@ -41,6 +41,7 @@ MODE_TO_ORS_PROFILE: Dict[str, Optional[str]] = {
     "walk": "foot-walking",
     "brt": "driving-car",
     "bus": "driving-car",
+    "shuttle": "driving-car",
     "danfo": "driving-car",
     "keke": "driving-car",
     "ferry": None,

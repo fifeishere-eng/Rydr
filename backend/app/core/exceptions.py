@@ -1,6 +1,5 @@
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from app.core.config import settings
 from app.core.logging import logger
 from app.schemas.response import ErrorResponse
 
@@ -22,13 +21,21 @@ async def busride_exception_handler(request: Request, exc: BusRideException):
     )
 
 
-async def general_exception_handler(request: Request, exc: Exception):
-    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
-    expose_detail = settings.ENVIRONMENT.lower() == "development"
+def build_redacted_internal_error_response(method: str, path: str, exc: Exception) -> JSONResponse:
+    """
+    Logs full exception details server-side and returns a redacted HTTP 500 response.
+    Never leaks raw database driver messages, SQL statements, schema identifiers, or tracebacks
+    to clients in any environment.
+    """
+    logger.exception("Unhandled error on %s %s (%s)", method, path, exc.__class__.__name__)
     return JSONResponse(
         status_code=500,
         content=ErrorResponse(
-            message="An unexpected error occurred.",
-            error=str(exc) if expose_detail else exc.__class__.__name__,
+            message="An unexpected server error occurred. Please try again later.",
+            error="internal_server_error",
         ).model_dump(),
     )
+
+
+async def general_exception_handler(request: Request, exc: Exception):
+    return build_redacted_internal_error_response(request.method, request.url.path, exc)

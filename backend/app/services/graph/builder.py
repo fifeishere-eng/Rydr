@@ -23,7 +23,7 @@ class TransitGraphBuilder:
     def build_and_snapshot(self, source_dataset_name: str) -> GraphSnapshot:
         logger.info("Building new graph snapshot from %s", source_dataset_name)
 
-        G = nx.DiGraph()
+        G = nx.MultiDiGraph()
 
         # 1. Load active stops with valid coordinates
         stops = self.db.query(BusStop).filter(BusStop.status == "active").all()
@@ -76,14 +76,18 @@ class TransitGraphBuilder:
             # GraphML requires non-None scalar attributes
             edge_polyline = (edge.geometry_polyline or "").strip()
             edge_geom_source = normalize_geometry_source(edge.geometry_source, has_polyline=bool(edge_polyline))
+            edge_key = f"{edge.route_id or 'transfer'}:{mode}:{edge.id}"
+            walk_kind = "transfer" if mode == "walk" else ""
             G.add_edge(
                 edge.origin_stop_id,
                 edge.dest_stop_id,
+                key=edge_key,
                 id=str(edge.id),
                 route_id=str(edge.route_id or ""),
                 route_name=str(route.name if route else f"{mode.upper()} corridor"),
                 operator=str(operator.name if operator else ""),
                 mode=mode,
+                walk_kind=walk_kind,
                 distance_meters=float(distance_meters),
                 duration_minutes=float(duration_minutes),
                 weight=float(duration_minutes),
@@ -126,7 +130,7 @@ class TransitGraphBuilder:
         # 4. Graph statistics
         edges_with_road_geometry = sum(
             1
-            for _, _, d in G.edges(data=True)
+            for _, _, _, d in G.edges(keys=True, data=True)
             if (d.get("geometry_polyline") or "").strip()
             and d.get("geometry_source") != GEOMETRY_SOURCE_CORRIDOR_DIRECT
         )
@@ -149,7 +153,7 @@ class TransitGraphBuilder:
         if G.number_of_nodes() > 0:
             tmp_path = os.path.join(artifact_dir, f".{snapshot_id}.{uuid.uuid4().hex[:6]}.tmp")
             try:
-                nx.write_graphml(G, tmp_path)
+                nx.write_graphml(G, tmp_path, named_key_ids=True)
                 os.replace(tmp_path, artifact_path)
             except Exception:
                 if os.path.exists(tmp_path):

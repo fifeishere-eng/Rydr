@@ -60,6 +60,7 @@ export const MapPinPickerModal: React.FC<MapPinPickerModalProps> = ({
   );
   const [hasAdjustedPin, setHasAdjustedPin] = useState(false);
   const [isResolvingPin, setIsResolvingPin] = useState(false);
+  const [outsideAreaMessage, setOutsideAreaMessage] = useState<string | null>(null);
   const reverseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -69,6 +70,12 @@ export const MapPinPickerModal: React.FC<MapPinPickerModalProps> = ({
     setSelected(seed);
     setHasAdjustedPin(false);
     setIsResolvingPin(false);
+    setOutsideAreaMessage(
+      seed.service_area_status === 'outside_service_area'
+        ? seed.precision_note ||
+            'This pin is outside Lagos State. Rydr currently supports journeys within Lagos State only.'
+        : null
+    );
     return () => {
       if (reverseTimerRef.current) clearTimeout(reverseTimerRef.current);
       abortRef.current?.abort();
@@ -77,6 +84,7 @@ export const MapPinPickerModal: React.FC<MapPinPickerModalProps> = ({
 
   const handlePinMoved = (lat: number, lng: number) => {
     setHasAdjustedPin(true);
+    setOutsideAreaMessage(null);
     setSelected((prev) => ({
       ...prev,
       latitude: lat,
@@ -102,6 +110,24 @@ export const MapPinPickerModal: React.FC<MapPinPickerModalProps> = ({
       abortRef.current = controller;
       try {
         const res = await reverseGeocodeCoordinate(lat, lng, controller?.signal);
+        if (!res.inServiceArea) {
+          // Backend-authoritative: pin is outside Lagos State and cannot be confirmed.
+          const msg =
+            res.serviceAreaMessage ||
+            'This pin is outside Lagos State. Rydr currently supports journeys within Lagos State only.';
+          setOutsideAreaMessage(msg);
+          setSelected((prev) => ({
+            ...prev,
+            name: res.location.name || 'Outside Lagos State',
+            subtitle: res.location.subtitle || `${lat.toFixed(5)}, ${lng.toFixed(5)} · Outside service area`,
+            latitude: lat,
+            longitude: lng,
+            service_area_status: 'outside_service_area',
+            precision_note: msg,
+          }));
+          return;
+        }
+        setOutsideAreaMessage(null);
         setSelected((prev) => {
           const revLoc = res.location;
           const isGenericFallback =
@@ -137,6 +163,13 @@ export const MapPinPickerModal: React.FC<MapPinPickerModalProps> = ({
   };
 
   const handleConfirmPress = () => {
+    if (
+      outsideAreaMessage ||
+      isResolvingPin ||
+      selected.service_area_status === 'outside_service_area'
+    ) {
+      return;
+    }
     if (reverseTimerRef.current) {
       clearTimeout(reverseTimerRef.current);
       reverseTimerRef.current = null;
@@ -152,6 +185,7 @@ export const MapPinPickerModal: React.FC<MapPinPickerModalProps> = ({
     setSelected(normalizeSearchResult(initialLocation));
     setHasAdjustedPin(false);
     setIsResolvingPin(false);
+    setOutsideAreaMessage(null);
   };
 
   if (!visible) return null;
@@ -256,7 +290,21 @@ export const MapPinPickerModal: React.FC<MapPinPickerModalProps> = ({
             {secondaryLine}
           </Text>
 
-          {confirmNeeded && (
+          {outsideAreaMessage && (
+            <View
+              style={[
+                styles.precisionNotice,
+                { backgroundColor: theme.colors.errorSoft, borderColor: theme.colors.error },
+              ]}
+              accessibilityRole="alert"
+            >
+              <Text style={[styles.precisionNoticeText, { color: theme.colors.error }]}>
+                {outsideAreaMessage}
+              </Text>
+            </View>
+          )}
+
+          {confirmNeeded && !outsideAreaMessage && (
             <View
               style={[
                 styles.precisionNotice,
@@ -290,8 +338,30 @@ export const MapPinPickerModal: React.FC<MapPinPickerModalProps> = ({
 
             <TouchableOpacity
               onPress={handleConfirmPress}
-              style={[styles.confirmBtn, { backgroundColor: theme.colors.primary }]}
+              disabled={
+                Boolean(outsideAreaMessage) ||
+                isResolvingPin ||
+                selected.service_area_status === 'outside_service_area'
+              }
+              style={[
+                styles.confirmBtn,
+                {
+                  backgroundColor: theme.colors.primary,
+                  opacity:
+                    outsideAreaMessage ||
+                    isResolvingPin ||
+                    selected.service_area_status === 'outside_service_area'
+                      ? 0.4
+                      : 1,
+                },
+              ]}
               accessibilityRole="button"
+              accessibilityState={{
+                disabled:
+                  Boolean(outsideAreaMessage) ||
+                  isResolvingPin ||
+                  selected.service_area_status === 'outside_service_area',
+              }}
               accessibilityLabel={`${confirmLabel}: ${selected.name}`}
             >
               <Text style={[styles.confirmBtnText, { color: theme.colors.textOnPrimary }]}>

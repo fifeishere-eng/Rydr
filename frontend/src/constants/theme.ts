@@ -38,6 +38,7 @@ export const MODE_COLORS: Record<string, { bg: string; fg: string; label: string
   keke: { bg: '#0B875B', fg: '#FFFFFF', label: 'Keke Napep', short: 'Keke' },
   bus: { bg: '#0F766E', fg: '#FFFFFF', label: 'Bus', short: 'Bus' },
   ferry: { bg: '#0284C7', fg: '#FFFFFF', label: 'Ferry', short: 'Ferry' },
+  shuttle: { bg: '#7C3AED', fg: '#FFFFFF', label: 'Shuttle', short: 'Shuttle' },
   walk: { bg: '#475569', fg: '#FFFFFF', label: 'Walk', short: 'Walk' },
 };
 

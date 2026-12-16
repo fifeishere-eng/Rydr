@@ -25,6 +25,7 @@ export const SignUpScreen = () => {
     cancelGuestUpgrade,
     pendingGuestUser,
     isLoading,
+    authInitError,
   } = useAuthStore();
   const navigation = useNavigation<any>();
   const { theme } = useAppTheme();
@@ -116,8 +117,26 @@ export const SignUpScreen = () => {
           </View>
         ) : null}
 
+        {authInitError ? (
+          <View
+            accessibilityRole="alert"
+            style={[
+              styles.errorBox,
+              {
+                backgroundColor: theme.colors.warningSoft ?? theme.colors.errorSoft,
+                borderWidth: 1,
+                borderColor: theme.colors.warning ?? theme.colors.error,
+              },
+            ]}
+          >
+            <Text style={[styles.errorText, { color: theme.colors.warning ?? theme.colors.error }]}>
+              Authentication setup issue: {authInitError}
+            </Text>
+          </View>
+        ) : null}
+
         {error ? (
-          <View style={[styles.errorBox, { backgroundColor: theme.colors.errorSoft }]}>
+          <View accessibilityRole="alert" style={[styles.errorBox, { backgroundColor: theme.colors.errorSoft }]}>
             <Text style={[styles.errorText, { color: theme.colors.error }]}>{error}</Text>
           </View>
         ) : null}

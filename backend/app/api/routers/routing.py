@@ -6,8 +6,14 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.exceptions import BusRideException
 from app.core.security import get_optional_current_user
 from app.schemas.response import BaseResponse
+from app.services.service_area import (
+    STATUS_INVALID_COORDINATES,
+    STATUS_OUTSIDE_SERVICE_AREA,
+    validate_service_area_point,
+)
 from app.schemas.journey import (
     RouteGenerationRequest,
     RerouteRequest,
@@ -55,6 +61,99 @@ def _ensure_graph_loaded(db: Session):
     return provider
 
 
+def _validate_routing_service_area(
+    *,
+    origin_lat: float,
+    origin_lng: float,
+    dest_lat: Optional[float],
+    dest_lng: Optional[float],
+    origin_label: Optional[str] = None,
+    dest_label: Optional[str] = None,
+) -> Optional[BaseResponse[RouteGenerationResponse]]:
+    """
+    Validates origin and destination coordinates through Rydr's shared Lagos State Admin-1
+    validator before route generation. Raises HTTP 422 for invalid/NaN/Inf coordinates and
+    returns a structured `outside_service_area` empty response when either endpoint is
+    outside Lagos State.
+    """
+    orig_check = validate_service_area_point(origin_lat, origin_lng)
+    if orig_check.status == STATUS_INVALID_COORDINATES:
+        raise BusRideException(
+            orig_check.message,
+            status_code=422,
+            details={**orig_check.to_dict(), "endpoint": "origin"},
+        )
+
+    if (dest_lat is None) != (dest_lng is None):
+        raise BusRideException(
+            "Both destination_lat and destination_lng must be provided together.",
+            status_code=422,
+            details={
+                "status": STATUS_INVALID_COORDINATES,
+                "code": STATUS_INVALID_COORDINATES,
+                "endpoint": "destination",
+            },
+        )
+
+    dest_check = None
+    if dest_lat is not None and dest_lng is not None:
+        dest_check = validate_service_area_point(dest_lat, dest_lng)
+        if dest_check.status == STATUS_INVALID_COORDINATES:
+            raise BusRideException(
+                dest_check.message,
+                status_code=422,
+                details={**dest_check.to_dict(), "endpoint": "destination"},
+            )
+
+    orig_outside = orig_check.status == STATUS_OUTSIDE_SERVICE_AREA
+    dest_outside = dest_check is not None and dest_check.status == STATUS_OUTSIDE_SERVICE_AREA
+    if not orig_outside and not dest_outside:
+        return None
+
+    if orig_outside and dest_outside:
+        outside_side = "both"
+        msg = (
+            "Both your starting location and destination are outside Lagos State. "
+            "Rydr currently supports journeys within Lagos State only."
+        )
+    elif orig_outside:
+        outside_side = "origin"
+        o_name = origin_label or "your starting location"
+        msg = (
+            f"Starting location ({o_name}) is outside Lagos State. "
+            "Rydr currently supports journeys within Lagos State only."
+        )
+    else:
+        outside_side = "destination"
+        d_name = dest_label or "your destination"
+        msg = (
+            f"Destination ({d_name}) is outside Lagos State. "
+            "Rydr currently supports journeys within Lagos State only."
+        )
+
+    return BaseResponse(
+        success=False,
+        message=msg,
+        data=RouteGenerationResponse(
+            journeys=[],
+            data_source="live_graph",
+            graph_snapshot_version=None,
+            empty_reason="outside_service_area",
+            coverage_detail={
+                "service_area_id": orig_check.service_area_id,
+                "service_area_name": orig_check.service_area_name,
+                "outside_side": outside_side,
+                "origin_in_service_area": orig_check.in_service_area,
+                "destination_in_service_area": dest_check.in_service_area if dest_check else True,
+                "origin_distance_to_boundary_meters": orig_check.distance_to_boundary_meters,
+                "destination_distance_to_boundary_meters": (
+                    dest_check.distance_to_boundary_meters if dest_check else None
+                ),
+            },
+        ),
+    )
+
+
 @router.post("/generate", response_model=BaseResponse[RouteGenerationResponse])
 def generate_routes(
     request: RouteGenerationRequest,
@@ -62,6 +161,17 @@ def generate_routes(
     db: Session = Depends(get_db),
 ):
     start_time = time.time()
+    outside_resp = _validate_routing_service_area(
+        origin_lat=request.origin_lat,
+        origin_lng=request.origin_lng,
+        dest_lat=request.destination_lat,
+        dest_lng=request.destination_lng,
+        origin_label=request.origin_name,
+        dest_label=request.destination_name,
+    )
+    if outside_resp is not None:
+        return outside_resp
+
     provider = _ensure_graph_loaded(db)
 
     if not provider.has_graph():
@@ -98,7 +208,15 @@ def generate_routes(
         empty_reason = generation_engine.last_empty_reason or "no_connecting_route"
         window_hint = generation_engine.last_service_window_hint
         coverage = generation_engine.last_coverage_detail
-        if empty_reason == "no_scheduled_service":
+        data_source = "unavailable" if empty_reason == "graph_unavailable" else "live_graph"
+        if empty_reason == "graph_unavailable":
+            msg = "Transit routing data is temporarily unavailable. Please try again shortly."
+        elif empty_reason == "transit_data_unverified":
+            msg = (
+                "Transit data for this corridor is currently unverified or under review, "
+                "so Rydr cannot safely recommend a route here yet."
+            )
+        elif empty_reason == "no_scheduled_service":
             window_note = f" (typical corridor hours: {window_hint})" if window_hint else ""
             msg = (
                 f"No scheduled public transit services are operating between these stops at the requested departure time{window_note}. "
@@ -141,8 +259,8 @@ def generate_routes(
             message=msg,
             data=RouteGenerationResponse(
                 journeys=[],
-                data_source="live_graph",
-                graph_snapshot_version=provider.get_active_version(),
+                data_source=data_source,
+                graph_snapshot_version=provider.get_active_version() if data_source == "live_graph" else None,
                 empty_reason=empty_reason,
                 service_window_hint=window_hint,
                 next_service_departure_time=generation_engine.last_next_service_departure_time,
@@ -155,6 +273,18 @@ def generate_routes(
 
     builder = JourneyBuilder(generation_engine.working_graph, snapshot_version=provider.get_active_version())
     journeys = builder.build_journeys(scored_paths, departure_time=dep_dt)
+
+    if not journeys:
+        return BaseResponse(
+            success=False,
+            message="No connecting public transit route meets your selected travel constraints.",
+            data=RouteGenerationResponse(
+                journeys=[],
+                data_source="live_graph",
+                graph_snapshot_version=provider.get_active_version(),
+                empty_reason="no_connecting_route",
+            ),
+        )
 
     duration_ms = (time.time() - start_time) * 1000
     logger.info("Generated %d journeys in %.2fms", len(journeys), duration_ms)
@@ -182,6 +312,17 @@ def reroute_journey(
     and returns fresh alternative JourneyObjects from the active transit graph.
     """
     start_time = time.time()
+    outside_resp = _validate_routing_service_area(
+        origin_lat=request.current_lat,
+        origin_lng=request.current_lng,
+        dest_lat=request.destination_lat,
+        dest_lng=request.destination_lng,
+        origin_label="your current location",
+        dest_label=request.destination_name,
+    )
+    if outside_resp is not None:
+        return outside_resp
+
     provider = _ensure_graph_loaded(db)
 
     if not provider.has_graph():
@@ -218,7 +359,12 @@ def reroute_journey(
         empty_reason = generation_engine.last_empty_reason or "no_connecting_route"
         window_hint = generation_engine.last_service_window_hint
         coverage = generation_engine.last_coverage_detail
-        if empty_reason == "no_scheduled_service":
+        data_source = "unavailable" if empty_reason == "graph_unavailable" else "live_graph"
+        if empty_reason == "graph_unavailable":
+            msg = "Transit routing data is temporarily unavailable for rerouting."
+        elif empty_reason == "transit_data_unverified":
+            msg = "Transit data along this reroute corridor is currently unverified or under review."
+        elif empty_reason == "no_scheduled_service":
             msg = "No scheduled transit services are operating from your current location at this time."
         elif empty_reason == "no_nearby_transit_stop":
             msg = "No supported boarding or alighting stop is close enough to reroute from your current position."
@@ -229,8 +375,8 @@ def reroute_journey(
             message=msg,
             data=RouteGenerationResponse(
                 journeys=[],
-                data_source="live_graph",
-                graph_snapshot_version=provider.get_active_version(),
+                data_source=data_source,
+                graph_snapshot_version=provider.get_active_version() if data_source == "live_graph" else None,
                 empty_reason=empty_reason,
                 service_window_hint=window_hint,
                 next_service_departure_time=generation_engine.last_next_service_departure_time,
@@ -243,6 +389,18 @@ def reroute_journey(
 
     builder = JourneyBuilder(generation_engine.working_graph, snapshot_version=provider.get_active_version())
     journeys = builder.build_journeys(scored_paths, departure_time=dep_dt)
+
+    if not journeys:
+        return BaseResponse(
+            success=False,
+            message="No alternative connecting routes meet your selected travel constraints.",
+            data=RouteGenerationResponse(
+                journeys=[],
+                data_source="live_graph",
+                graph_snapshot_version=provider.get_active_version(),
+                empty_reason="no_connecting_route",
+            ),
+        )
 
     duration_ms = (time.time() - start_time) * 1000
     logger.info(
@@ -265,10 +423,10 @@ def reroute_journey(
 
 @router.get("/walking-path", response_model=BaseResponse[WalkingPathResponse])
 def get_walking_path(
-    origin_lat: float = Query(..., ge=-90.0, le=90.0),
-    origin_lng: float = Query(..., ge=-180.0, le=180.0),
-    dest_lat: float = Query(..., ge=-90.0, le=90.0),
-    dest_lng: float = Query(..., ge=-180.0, le=180.0),
+    origin_lat: float = Query(...),
+    origin_lng: float = Query(...),
+    dest_lat: float = Query(...),
+    dest_lng: float = Query(...),
     current_user: Optional[dict] = Depends(get_optional_current_user),
 ):
     """
@@ -279,6 +437,33 @@ def get_walking_path(
          `WALKING_ROUTING_PROVIDER` is `auto` or `osrm`.
       3. Honest `available=False` fallback when disabled or unreachable — never fabricates a straight line.
     """
+    orig_check = validate_service_area_point(origin_lat, origin_lng)
+    if orig_check.status == STATUS_INVALID_COORDINATES:
+        raise BusRideException(
+            orig_check.message,
+            status_code=422,
+            details={**orig_check.to_dict(), "endpoint": "origin"},
+        )
+    dest_check = validate_service_area_point(dest_lat, dest_lng)
+    if dest_check.status == STATUS_INVALID_COORDINATES:
+        raise BusRideException(
+            dest_check.message,
+            status_code=422,
+            details={**dest_check.to_dict(), "endpoint": "destination"},
+        )
+    if not orig_check.in_service_area or not dest_check.in_service_area:
+        return BaseResponse(
+            success=True,
+            message="Walking directions are only available within Lagos State.",
+            data=WalkingPathResponse(
+                available=False,
+                geometry_source="unavailable",
+                unavailable_reason=(
+                    "outside_service_area: Rydr currently supports walking directions within Lagos State only."
+                ),
+            ),
+        )
+
     provider_mode = (settings.WALKING_ROUTING_PROVIDER or "auto").strip().lower()
     if provider_mode == "disabled":
         return BaseResponse(

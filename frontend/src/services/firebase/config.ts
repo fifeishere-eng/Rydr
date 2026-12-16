@@ -21,6 +21,7 @@ export interface FirebaseEnvironmentSnapshot {
   configured: boolean;
   missingRequiredKeys: string[];
   missingOptionalKeys: string[];
+  validationErrors: string[];
   config: FirebaseWebConfig;
   googleOAuth: GoogleOAuthConfig;
 }
@@ -96,16 +97,34 @@ export function readFirebaseEnvironment(
     cleanEnvValue(env.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID);
   const redirectUri = cleanEnvValue(env.EXPO_PUBLIC_GOOGLE_REDIRECT_URI);
 
-  // Initializing @firebase/app + @firebase/auth requires at least apiKey, projectId, and appId.
-  const configured = Boolean(apiKey && projectId && appId);
+  const resolvedAuthDomain = authDomain || `${projectId}.firebaseapp.com`;
+  const validationErrors: string[] = [];
+  if (apiKey && /\s/.test(apiKey)) {
+    validationErrors.push('EXPO_PUBLIC_FIREBASE_API_KEY contains whitespace.');
+  }
+  if (rawAuthDomain && (/^https?:\/\//i.test(rawAuthDomain) || /[\s/]/.test(rawAuthDomain))) {
+    validationErrors.push(
+      'EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN must be a hostname (e.g. rydr-2f9b9.firebaseapp.com), not a URL.'
+    );
+  }
+  if (rawProjectId && !/^[a-z0-9-]+$/i.test(rawProjectId)) {
+    validationErrors.push('EXPO_PUBLIC_FIREBASE_PROJECT_ID contains invalid characters.');
+  }
+  if (appId && !/^\d+:\d+:(web|ios|android):[0-9a-zA-Z]+$/.test(appId)) {
+    validationErrors.push('EXPO_PUBLIC_FIREBASE_APP_ID does not match Firebase app ID format.');
+  }
+
+  // Initializing @firebase/app + @firebase/auth requires valid apiKey, projectId, and appId.
+  const configured = Boolean(apiKey && projectId && appId && validationErrors.length === 0);
 
   return {
     configured,
     missingRequiredKeys,
     missingOptionalKeys,
+    validationErrors,
     config: {
       apiKey,
-      authDomain: authDomain || `${projectId}.firebaseapp.com`,
+      authDomain: resolvedAuthDomain,
       projectId,
       storageBucket,
       messagingSenderId,

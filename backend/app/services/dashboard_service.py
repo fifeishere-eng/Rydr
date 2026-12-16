@@ -3,6 +3,8 @@ from typing import List, Optional
 from sqlalchemy.orm import Session
 from app.models.location import SavedLocation, RecentDestination
 from app.models.journey import Journey
+from app.core.exceptions import BusRideException
+from app.services.service_area import validate_service_area_point
 from app.schemas.dashboard import (
     ActiveJourneySummary,
     DashboardSummaryResponse,
@@ -60,6 +62,13 @@ class DashboardService:
     def create_saved_place(
         self, user_id: str, payload: SavedLocationCreateRequest
     ) -> SavedLocationResponse:
+        validation = validate_service_area_point(payload.latitude, payload.longitude)
+        if not validation.is_valid:
+            raise BusRideException(
+                validation.message,
+                status_code=422,
+                details=validation.to_dict(),
+            )
         cleaned_name = payload.name.strip()
         cleaned_address = payload.address.strip()
         # Update existing slot if user saves the same standard label ("Home", "Work", "School")
@@ -109,6 +118,16 @@ class DashboardService:
             record.name = payload.name.strip()
         if payload.address is not None:
             record.address = payload.address.strip()
+        if payload.latitude is not None or payload.longitude is not None:
+            next_lat = payload.latitude if payload.latitude is not None else record.latitude
+            next_lng = payload.longitude if payload.longitude is not None else record.longitude
+            validation = validate_service_area_point(next_lat, next_lng)
+            if not validation.is_valid:
+                raise BusRideException(
+                    validation.message,
+                    status_code=422,
+                    details=validation.to_dict(),
+                )
         if payload.latitude is not None:
             record.latitude = payload.latitude
         if payload.longitude is not None:
@@ -135,6 +154,13 @@ class DashboardService:
     def record_recent_destination(
         self, user_id: str, payload: RecentDestinationCreateRequest
     ) -> RecentDestinationResponse:
+        validation = validate_service_area_point(payload.latitude, payload.longitude)
+        if not validation.is_valid:
+            raise BusRideException(
+                validation.message,
+                status_code=422,
+                details=validation.to_dict(),
+            )
         cleaned_address = payload.address.strip()
         existing = (
             self.db.query(RecentDestination)

@@ -31,6 +31,13 @@ _REAL_HTTPX_CLIENT = httpx.Client
 
 from app.core.config import settings
 from app.schemas.search import AddressComponents, SearchResult
+from app.services.service_area import (
+    STATUS_OUTSIDE_SERVICE_AREA,
+    detect_out_of_lagos_intent,
+    extract_unrecognized_trailing_qualifiers,
+    get_service_area_bounds,
+    validate_service_area_point,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -176,6 +183,10 @@ def _deduplicate_external_results(items: List[SearchResult]) -> List[SearchResul
     return deduped
 
 
+def _is_in_lagos_service_area(lat: float, lng: float) -> bool:
+    return validate_service_area_point(lat, lng).is_valid
+
+
 def _is_in_sw_nigeria(lat: float, lng: float) -> bool:
     return (
         SW_NIGERIA_LAT_MIN <= lat <= SW_NIGERIA_LAT_MAX
@@ -188,8 +199,8 @@ def _is_in_nigeria(lat: float, lng: float) -> bool:
 
 
 def _resolve_bias_point(lat: Optional[float], lng: Optional[float]) -> Tuple[float, float]:
-    if lat is not None and lng is not None and _is_in_nigeria(lat, lng):
-        return lat, lng
+    if lat is not None and lng is not None and validate_service_area_point(lat, lng).is_valid:
+        return float(lat), float(lng)
     return LAGOS_CENTER_LAT, LAGOS_CENTER_LNG
 
 
@@ -251,6 +262,7 @@ _ABBREV_SUBS = (
     (re.compile(r"\bRd\.?(?=\s|,|$)", re.IGNORECASE), "Road"),
     (re.compile(r"\bStr?\.?(?=\s|,|$)", re.IGNORECASE), "Street"),
     (re.compile(r"\bAve?\.?(?=\s|,|$)", re.IGNORECASE), "Avenue"),
+    (re.compile(r"\bWy\.?(?=\s|,|$)", re.IGNORECASE), "Way"),
     (re.compile(r"\bCres\.?(?=\s|,|$)", re.IGNORECASE), "Crescent"),
     (re.compile(r"\bCl\.?(?=\s|,|$)", re.IGNORECASE), "Close"),
     (re.compile(r"\bDrv?\.?(?=\s|,|$)", re.IGNORECASE), "Drive"),
@@ -269,8 +281,9 @@ _SPELLING_SUBS = (
     (re.compile(r"\bStret\b|\bSteet\b", re.IGNORECASE), "Street"),
     (re.compile(r"\bRaod\b", re.IGNORECASE), "Road"),
     (re.compile(r"\bBourdil+on\b|\bBordil+on\b", re.IGNORECASE), "Bourdillon"),
-    (re.compile(r"\bAdmirality\b|\bAdmiraty\b", re.IGNORECASE), "Admiralty"),
+    (re.compile(r"\bAdmirality\b|\bAdmiraty\b|\bAdmrty\b|\bAdmirlt?y\b", re.IGNORECASE), "Admiralty"),
     (re.compile(r"\bOdekun\b|\bOdekuu\b", re.IGNORECASE), "Odeku"),
+    (re.compile(r"\bAkin\s*o?la\s*su[nk]{1,2}a?n?m+i\b", re.IGNORECASE), "Akin Olasunkanmi"),
     (re.compile(r"\bOlasukanmi\b|\bOlasunkami\b|\bOlasukanmmi\b", re.IGNORECASE), "Olasunkanmi"),
     (re.compile(r"\bBode\s+Tomas\b", re.IGNORECASE), "Bode Thomas"),
     (re.compile(r"\bAwolwo\b|\bAwolow\b", re.IGNORECASE), "Awolowo"),
@@ -295,6 +308,7 @@ _GENERIC_ADDRESS_TOKENS = {
     "plot", "no", "number", "house", "flat", "block", "suite", "senator", "chief",
     "dr", "prof", "alhaji", "prince", "sir", "i", "ii", "iii", "1", "2", "3",
     "gate", "main", "first", "second", "third", "entrance", "bus", "stop", "terminal",
+    "of", "the", "and", "in", "at", "by", "on", "for", "to",
 }
 
 
@@ -354,6 +368,183 @@ def _best_token_overlap_score(query_tokens: List[str], cand_tokens: List[str]) -
     return total / len(query_tokens)
 
 
+_PURE_SUBUNIT_SEGMENT_RE = re.compile(
+    r"^\s*(?:flat|suite|apt|apartment|unit|block|blk|wing|floor|flr|shop|office)\s+[a-z0-9-]+\s*$",
+    re.IGNORECASE,
+)
+_INCOMPLETE_SUBUNIT_SEGMENT_RE = re.compile(
+    r"^\s*(?:flat|suite|apt|apartment|unit|block|blk|wing|floor|flr|shop|office|plot|house|hse|no\.?)\s+[a-z0-9-]+(?:\s+[a-z0-9-]+)?\s*$",
+    re.IGNORECASE,
+)
+_INCOMPLETE_SUBUNIT_HEAD_RE = re.compile(
+    r"^\s*(?:flat|suite|apt|apartment|unit|block|blk|wing|floor|flr|shop|office|plot|house|hse|no\.?)\s+[a-z0-9-]+\s*$",
+    re.IGNORECASE,
+)
+INCOMPLETE_SUBUNIT_NOTE = (
+    "Please add a street name, estate, or Lagos neighbourhood "
+    "(for example: 'Block 4, Jakande Estate, Isolo') or drop a pin on the map."
+)
+_VENUE_OR_STREET_ANCHOR_RE = re.compile(
+    r"\b(?:road|rd|street|st|avenue|ave|way|close|crescent|drive|lane|expressway|"
+    r"mall|plaza|market|centre|center|tower|building|hospital|estate|university|airport|square|complex)\b",
+    re.IGNORECASE,
+)
+_LAGOS_LOCALITY_PATTERN = (
+    r"magodo(?:\s+phase\s+[i123]+)?|shangisha|victoria\s+garden\s+city|vgc|"
+    r"victoria\s+island|lekki(?:\s+phase\s+[i123]+)?|ikoyi|ikeja(?:\s+gra)?|"
+    r"alausa|ogba|agidingbi|omole(?:\s+phase\s+[i123]+)?|maryland|ojota|ketu|mile\s*12|"
+    r"oshodi|yaba|akoka|bariga|gbagada(?:\s+phase\s+[i123]+)?|oworonshoki|surulere|"
+    r"festac(?:\s+town)?|mile\s*2|ajah|chevron|sangotedo|badore|ikate|isolo|okota|"
+    r"egbeda|akowonjo|abule\s+egba|iyana\s+ipaja|ikorodu|apapa|badagry|epe|obalende|"
+    r"costain|somolu|shomolu|mushin|palmgrove|onipanu|anthony|ojuelegba|tejuosho|"
+    r"amuwo\s*odofin|itire|opebi|allen|berger|ojodu|agege|ifako|ikota|osapa|jakande"
+)
+_KNOWN_LAGOS_LOCALITIES_RE = re.compile(
+    rf"(?:^|[\s,])({_LAGOS_LOCALITY_PATTERN})\s*$",
+    re.IGNORECASE,
+)
+_KNOWN_LAGOS_LOCALITY_ANYWHERE_RE = re.compile(
+    rf"\b({_LAGOS_LOCALITY_PATTERN})\b",
+    re.IGNORECASE,
+)
+
+# Approximate geographic anchors (lat, lng, generous radius_km) for Lagos localities used to
+# validate explicit locality constraints without rejecting valid adjacent OSM neighbourhood labels
+# (e.g., Ikeja City Mall tagged Agidingbi/Ikeja when the passenger searched Alausa).
+_LAGOS_LOCALITY_ANCHORS: Dict[str, Tuple[float, float, float]] = {
+    "magodo": (6.6200, 3.3750, 4.5),
+    "shangisha": (6.6200, 3.3660, 3.5),
+    "victoria garden city": (6.4630, 3.5500, 4.0),
+    "vgc": (6.4630, 3.5500, 4.0),
+    "victoria island": (6.4300, 3.4250, 5.0),
+    "lekki": (6.4500, 3.5150, 14.0),
+    "ikoyi": (6.4530, 3.4340, 4.5),
+    "ikeja": (6.6010, 3.3510, 6.5),
+    "alausa": (6.6140, 3.3580, 4.0),
+    "ogba": (6.6320, 3.3380, 4.0),
+    "agidingbi": (6.6220, 3.3550, 3.5),
+    "omole": (6.6350, 3.3620, 3.5),
+    "maryland": (6.5740, 3.3670, 3.5),
+    "ojota": (6.5870, 3.3790, 3.5),
+    "ketu": (6.5970, 3.3860, 4.0),
+    "mile 12": (6.6030, 3.3960, 4.0),
+    "oshodi": (6.5560, 3.3460, 4.5),
+    "yaba": (6.5120, 3.3750, 4.0),
+    "akoka": (6.5200, 3.3900, 3.5),
+    "bariga": (6.5350, 3.3900, 4.0),
+    "gbagada": (6.5550, 3.3880, 4.5),
+    "oworonshoki": (6.5520, 3.4020, 4.0),
+    "surulere": (6.5000, 3.3520, 5.0),
+    "itire": (6.5120, 3.3420, 4.0),
+    "festac": (6.4660, 3.2830, 5.0),
+    "mile 2": (6.4650, 3.3140, 4.0),
+    "amuwo odofin": (6.4650, 3.3050, 5.5),
+    "ajah": (6.4680, 3.5750, 7.0),
+    "chevron": (6.4480, 3.5300, 4.0),
+    "sangotedo": (6.4680, 3.6350, 6.0),
+    "badore": (6.5020, 3.6000, 5.0),
+    "ikate": (6.4340, 3.4850, 4.0),
+    "isolo": (6.5280, 3.3200, 4.5),
+    "okota": (6.5050, 3.3200, 4.0),
+    "egbeda": (6.5950, 3.2900, 5.0),
+    "akowonjo": (6.5880, 3.3050, 4.0),
+    "abule egba": (6.6470, 3.3040, 5.0),
+    "iyana ipaja": (6.6150, 3.3000, 4.5),
+    "ikorodu": (6.6190, 3.5100, 9.0),
+    "apapa": (6.4480, 3.3600, 5.0),
+    "badagry": (6.4310, 2.8880, 12.0),
+    "epe": (6.5840, 3.9830, 12.0),
+    "obalende": (6.4480, 3.4130, 3.0),
+    "costain": (6.4800, 3.3700, 3.0),
+    "somolu": (6.5380, 3.3770, 4.0),
+    "shomolu": (6.5380, 3.3770, 4.0),
+    "mushin": (6.5300, 3.3500, 4.0),
+    "palmgrove": (6.5440, 3.3670, 3.0),
+    "onipanu": (6.5330, 3.3660, 3.0),
+    "anthony": (6.5570, 3.3690, 3.0),
+    "ojuelegba": (6.5090, 3.3670, 3.0),
+    "tejuosho": (6.5080, 3.3700, 3.0),
+    "opebi": (6.5940, 3.3600, 3.0),
+    "allen": (6.6010, 3.3520, 3.0),
+    "berger": (6.6470, 3.3740, 4.0),
+    "ojodu": (6.6470, 3.3740, 4.0),
+    "agege": (6.6200, 3.3200, 4.5),
+}
+
+
+def _canonical_locality_key(text: str) -> str:
+    norm = re.sub(r"\bphase\s+[i123]+\b", "", (text or "").lower(), flags=re.IGNORECASE)
+    norm = re.sub(r"\b(?:gra|town|lagos|state|nigeria)\b", "", norm, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", norm).strip(" ,")
+
+
+def _lookup_locality_anchor(locality: str) -> Optional[Tuple[float, float, float]]:
+    key = _canonical_locality_key(locality)
+    if key in _LAGOS_LOCALITY_ANCHORS:
+        return _LAGOS_LOCALITY_ANCHORS[key]
+    for known_key, anchor in _LAGOS_LOCALITY_ANCHORS.items():
+        if known_key in key or (len(key) >= 4 and key in known_key):
+            return anchor
+    return None
+
+
+def is_pure_subunit_query(raw_query: str) -> bool:
+    """
+    Returns True when a query consists solely of interior building/unit markers
+    (e.g. 'Block C', 'Flat 3', 'Block 4, Flat 3', 'Plot 5, Block C, Lagos')
+    with no street, estate, landmark, or Lagos neighbourhood anchor.
+    """
+    cleaned = re.sub(r"\s+", " ", (raw_query or "").strip())
+    if not cleaned:
+        return False
+    stripped = _strip_geographic_tails(cleaned)
+    if not stripped:
+        return False
+    segments = [seg.strip() for seg in re.split(r"[,;/]+", stripped) if seg.strip()]
+    if not segments:
+        return False
+    if all(_INCOMPLETE_SUBUNIT_HEAD_RE.match(seg) for seg in segments):
+        return True
+    # Also catch space-separated pure subunit chains like "Block 4 Flat 3"
+    rem = stripped
+    matched_any = False
+    while rem:
+        m = re.match(
+            r"^(?:flat|suite|apt|apartment|unit|block|blk|wing|floor|flr|shop|office|plot|house|hse|no\.?)\s+[a-z0-9-]+(?:\s*[,;/]\s*|\s+|$)",
+            rem,
+            re.IGNORECASE,
+        )
+        if not m:
+            return False
+        matched_any = True
+        rem = rem[m.end():].strip()
+    return matched_any
+
+
+def _is_locality_only_query(parsed_query: "ParsedAddressQuery") -> bool:
+    """
+    Returns True when the user searched for a neighbourhood / district / estate area
+    (e.g. 'Agidingbi, Ikeja, Lagos', 'Chevron', 'Surulere, Lagos') rather than a
+    specific street, building, house number, or named commercial venue.
+    """
+    if parsed_query.housenumber or parsed_query.is_incomplete_subunit:
+        return False
+    cleaned = parsed_query.cleaned
+    if _STREET_SUFFIX_RE.search(cleaned) or _ENTRANCE_NAME_RE.search(cleaned) or _VENUE_OR_STREET_ANCHOR_RE.search(cleaned):
+        return False
+    stripped = _strip_geographic_tails(parsed_query.core_query or cleaned)
+    if not stripped:
+        return False
+    segments = [seg.strip() for seg in stripped.split(",") if seg.strip()]
+    if not segments:
+        return False
+    return all(_lookup_locality_anchor(seg) is not None for seg in segments)
+
+
+# Shared composite wall-clock ceiling kept safely beneath frontend's 15s Axios timeout
+COMPOSITE_MAX_WALL_CLOCK_SECONDS = 8.5
+
+
 @dataclass
 class ParsedAddressQuery:
     cleaned: str
@@ -365,6 +556,9 @@ class ParsedAddressQuery:
     spelling_changed: bool = False
     is_off_street: bool = False
     area_fallback_variants: List[str] = field(default_factory=list)
+    core_query: Optional[str] = None
+    explicit_localities: List[str] = field(default_factory=list)
+    is_incomplete_subunit: bool = False
 
 
 def _strip_geographic_tails(text: str) -> str:
@@ -387,17 +581,43 @@ def parse_address_query(raw_query: str) -> ParsedAddressQuery:
     while keeping exact user query first.
     """
     cleaned = re.sub(r"\s+", " ", (raw_query or "").strip())
-    without_subunit = _LEADING_SUBUNIT_RE.sub("", cleaned).strip()
+    if is_pure_subunit_query(cleaned):
+        return ParsedAddressQuery(
+            cleaned=cleaned,
+            housenumber=None,
+            street_part=None,
+            fallback_variants=[],
+            spelling_normalized=None,
+            spelling_changed=False,
+            is_off_street=False,
+            area_fallback_variants=[],
+            core_query=None,
+            explicit_localities=[],
+            is_incomplete_subunit=True,
+        )
+    without_subunit = _LEADING_SUBUNIT_RE.sub("", cleaned).strip(" ,")
     is_off_street = bool(_LEADING_OFF_RE.match(without_subunit or cleaned))
-    without_off = _LEADING_OFF_RE.sub("", without_subunit or cleaned).strip() if is_off_street else (without_subunit or cleaned)
-
-    expanded_full, spelling_changed = normalize_spelling_variations(without_off or cleaned)
-    # Also retain plain abbreviation expansion so Phase 1 -> Phase I works even without spelling changes
-    abbrev_only = _expand_lagos_abbreviations(without_off or cleaned)
+    without_off = _LEADING_OFF_RE.sub("", without_subunit or cleaned).strip(" ,") if is_off_street else (without_subunit or cleaned)
 
     match = _LEADING_HOUSE_NUMBER_RE.match(without_off or cleaned)
     housenumber = re.sub(r"\s+", "", match.group(1)) if match else None
-    street_part = match.group(2).strip() if match else None
+    raw_street_part = match.group(2).strip(" ,") if match else None
+    # Strip interior subunit prefixes appearing AFTER Plot/House number (e.g. "Plot 5, Block C, Chevron Drive, Lekki")
+    if raw_street_part:
+        cleaned_street_part = _LEADING_SUBUNIT_RE.sub("", raw_street_part).strip(" ,")
+        street_part = cleaned_street_part or raw_street_part
+    else:
+        street_part = None
+
+    core_base = (
+        f"{housenumber} {street_part}".strip()
+        if (housenumber and street_part and raw_street_part and street_part != raw_street_part)
+        else (without_off or cleaned)
+    )
+    expanded_full, spelling_changed = normalize_spelling_variations(core_base)
+    # Also retain plain abbreviation expansion so Phase 1 -> Phase I works even without spelling changes
+    abbrev_only = _expand_lagos_abbreviations(core_base)
+
     expanded_street: Optional[str] = None
     if street_part:
         expanded_street, street_sp_changed = normalize_spelling_variations(street_part)
@@ -408,7 +628,9 @@ def parse_address_query(raw_query: str) -> ParsedAddressQuery:
 
     def _add(text: str, dropped: bool) -> None:
         norm = re.sub(r"\s+", " ", (text or "").strip(" ,"))
-        if len(norm) >= 3 and norm.lower() not in seen:
+        if len(norm) < 3 or _PURE_SUBUNIT_SEGMENT_RE.match(norm):
+            return
+        if norm.lower() not in seen:
             seen.add(norm.lower())
             variants.append((norm, dropped))
 
@@ -424,27 +646,55 @@ def parse_address_query(raw_query: str) -> ParsedAddressQuery:
     if housenumber and street_part:
         # 2. Street + district without the house number (house numbers are sparse in OSM Lagos)
         _add(_strip_geographic_tails(expanded_street or street_part), True)
-        # 3. Street name only (first comma-separated segment)
-        first_segment = (expanded_street or street_part).split(",")[0]
-        _add(_strip_geographic_tails(first_segment), True)
+        # 3. Street name only (first non-subunit comma-separated segment)
+        street_segments = [
+            seg.strip()
+            for seg in (expanded_street or street_part).split(",")
+            if seg.strip() and not _PURE_SUBUNIT_SEGMENT_RE.match(seg.strip())
+        ]
+        if street_segments:
+            _add(_strip_geographic_tails(street_segments[0]), True)
     else:
         stripped = _strip_geographic_tails(expanded_full)
         if "," in stripped:
-            # Handle "Admiralty Way, Lekki Phase 1" -> try "Admiralty Way, Lekki" or first segment
+            parts = [
+                p.strip()
+                for p in stripped.split(",")
+                if p.strip() and not _PURE_SUBUNIT_SEGMENT_RE.match(p.strip())
+            ]
+            # For multi-part commercial queries like "Shoprite, Ikeja City Mall, Alausa",
+            # prefer the venue + area anchor ("Ikeja City Mall, Alausa") ahead of bare store name.
+            if len(parts) >= 3:
+                _add(", ".join(parts[1:]), False)
+            # Handle "Admiralty Way, Lekki Phase 1" -> try "Admiralty Way, Lekki"
             _add(re.sub(r"\bPhase\s+[I123]+\b", "", stripped, flags=re.IGNORECASE), False)
-            _add(stripped.split(",")[0], False)
+            # Preserve explicit disambiguating locality segments (e.g. never strip "Isolo" from
+            # "Jakande Estate, Isolo" into bare "Jakande Estate", which collides with Mile 2 / Lekki).
+            has_explicit_tail_locality = len(parts) == 2 and _lookup_locality_anchor(parts[1]) is not None
+            if parts and not has_explicit_tail_locality:
+                _add(parts[0], False)
         # Handle "Festac Town 23 Road" -> try "23 Road, Festac" and keep "Festac Town" as area fallback
         num_road = _NUMBERED_ROAD_RE.search(stripped)
         if num_road and "festac" in stripped.lower():
             _add(f"{num_road.group(1)} Road, Festac", False)
 
-    # 4. Separate estate/neighbourhood fallback ONLY when the query contains a real comma-separated
-    #    sub-area beyond bare "Lagos" / "Nigeria" (e.g. "Magodo Phase 2" or "Victoria Garden City"),
+    # 4. Separate estate/neighbourhood fallback ONLY when the query contains a real sub-area
+    #    beyond bare "Lagos" / "Nigeria" (either comma-separated or a known Lagos locality),
     #    or a known numbered-road estate like "Festac Town".
     area_fallbacks: List[str] = []
+    explicit_localities: List[str] = []
     area_source = _strip_geographic_tails(expanded_street or expanded_full)
     if "," in area_source:
-        tail_parts = [p.strip() for p in area_source.split(",")[1:] if p.strip()]
+        tail_parts = [
+            p.strip()
+            for p in area_source.split(",")[1:]
+            if p.strip() and not _PURE_SUBUNIT_SEGMENT_RE.match(p.strip())
+        ]
+        for tp in tail_parts:
+            tp_clean = _strip_geographic_tails(tp)
+            if tp_clean and _lookup_locality_anchor(tp_clean) is not None:
+                if tp_clean.lower() not in {x.lower() for x in explicit_localities}:
+                    explicit_localities.append(tp_clean)
         area_candidate = _strip_geographic_tails(", ".join(tail_parts))
         if len(area_candidate) >= 3 and area_candidate.lower() not in ("lagos", "nigeria", "lagos state"):
             area_fallbacks.append(area_candidate)
@@ -453,6 +703,16 @@ def parse_address_query(raw_query: str) -> ParsedAddressQuery:
                 area_fallbacks.append(area_no_phase)
     elif "festac" in area_source.lower() and _NUMBERED_ROAD_RE.search(area_source):
         area_fallbacks.append("Festac Town, Lagos")
+        explicit_localities.append("Festac")
+    else:
+        loc_match = _KNOWN_LAGOS_LOCALITIES_RE.search(area_source) or _KNOWN_LAGOS_LOCALITY_ANYWHERE_RE.search(area_source)
+        if loc_match:
+            loc_name = loc_match.group(1).strip()
+            # Only treat as an area fallback when the user also typed something beyond the bare locality
+            if len(loc_name) < len(area_source.strip()):
+                area_fallbacks.append(f"{loc_name}, Lagos")
+                if _lookup_locality_anchor(loc_name) is not None:
+                    explicit_localities.append(loc_name)
 
     return ParsedAddressQuery(
         cleaned=cleaned,
@@ -463,6 +723,9 @@ def parse_address_query(raw_query: str) -> ParsedAddressQuery:
         spelling_changed=spelling_changed,
         is_off_street=is_off_street,
         area_fallback_variants=area_fallbacks[:2],
+        core_query=expanded_full,
+        explicit_localities=explicit_localities,
+        is_incomplete_subunit=False,
     )
 
 
@@ -562,6 +825,29 @@ def _result_housenumber(result: SearchResult) -> Optional[str]:
     return m.group(1).lower() if m else None
 
 
+def _tokens_coherently_match(
+    req_tokens: List[str],
+    cand_tokens: List[str],
+    *,
+    min_avg: float = 0.62,
+    min_pair_token: float = 0.55,
+) -> bool:
+    """
+    Requires meaningful token coverage so a single shared word (e.g. 'Akinola' in
+    'Akinola Street' vs 'Akinola Sukanmi Street') cannot carry an unmatched distinctive token.
+    """
+    if not req_tokens or not cand_tokens:
+        return False
+    sims = [max(_fuzzy_token_similarity(qt, ct) for ct in cand_tokens) for qt in req_tokens]
+    avg = sum(sims) / len(sims)
+    if len(req_tokens) == 1:
+        return avg >= min_avg
+    if len(req_tokens) == 2:
+        return avg >= max(min_avg, 0.65) and min(sims) >= min_pair_token
+    matched_count = sum(1 for s in sims if s >= 0.60)
+    return avg >= min_avg and matched_count >= max(2, math.ceil(len(req_tokens) * 0.66))
+
+
 def _candidate_matches_street(result: SearchResult, requested_street: Optional[str]) -> bool:
     if not requested_street:
         return True
@@ -570,13 +856,31 @@ def _candidate_matches_street(result: SearchResult, requested_street: Optional[s
     if not req_tokens:
         return True
     comp = result.address_components
-    cand_street_text = " ".join(
-        p for p in [comp.street if comp else None, result.name] if p
-    )
+    # Prefer the explicit street component whenever present so a matching district/building name
+    # (e.g. district='Chevron') cannot mask a conflicting street ('Wood Dove Drive').
+    cand_street_text = (comp.street if (comp and comp.street) else None) or result.name or ""
     cand_tokens = _meaningful_tokens(cand_street_text)
     if not cand_tokens:
         return False
-    return _best_token_overlap_score(req_tokens, cand_tokens) >= 0.72
+    return _tokens_coherently_match(req_tokens, cand_tokens, min_avg=0.72, min_pair_token=0.60)
+
+
+def _candidate_matches_locality(result: SearchResult, locality: str, cand_full: str) -> bool:
+    """
+    Verifies a candidate matches an explicitly requested Lagos locality via either
+    address text overlap OR geographic proximity to the locality's Lagos anchor.
+    """
+    loc_tokens = _meaningful_tokens(locality)
+    cand_tokens = _meaningful_tokens(cand_full)
+    if loc_tokens and cand_tokens and _tokens_coherently_match(loc_tokens, cand_tokens, min_avg=0.78, min_pair_token=0.72):
+        return True
+    anchor = _lookup_locality_anchor(locality)
+    if anchor is not None:
+        a_lat, a_lng, radius_km = anchor
+        dist_m = _haversine_meters(result.latitude, result.longitude, a_lat, a_lng)
+        return dist_m <= radius_km * 1000.0
+    # Unknown/unanchored locality: require text match if tokens exist
+    return not loc_tokens
 
 
 def classify_housenumber_match(
@@ -626,11 +930,43 @@ def _filter_incoherent_results(
     if not results or is_area_fallback:
         return results
 
-    target_text = parsed_query.street_part or parsed_query.spelling_normalized or parsed_query.cleaned
-    target_first = _strip_geographic_tails(target_text.split(",")[0])
-    req_tokens = _meaningful_tokens(target_first)
+    target_text = (
+        parsed_query.street_part
+        or parsed_query.core_query
+        or parsed_query.spelling_normalized
+        or parsed_query.cleaned
+    )
+    raw_segments = [
+        _strip_geographic_tails(seg)
+        for seg in target_text.split(",")
+        if seg.strip() and not _PURE_SUBUNIT_SEGMENT_RE.match(seg.strip())
+    ]
+    req_tokens: List[str] = []
+    primary_idx = 0
+    for idx, seg in enumerate(raw_segments):
+        toks = _meaningful_tokens(seg)
+        if toks:
+            req_tokens = toks
+            primary_idx = idx
+            break
+
+    # For non-housenumber multi-part commercial queries ("Shoprite, Ikeja City Mall, Alausa"),
+    # allow strong matches against the secondary venue/street anchor ("Ikeja City Mall").
+    anchor_tokens: List[str] = []
+    if parsed_query.housenumber is None and len(raw_segments) > primary_idx + 1:
+        second_seg = raw_segments[primary_idx + 1]
+        is_intermediate_venue = (len(raw_segments) > primary_idx + 2) or bool(
+            _VENUE_OR_STREET_ANCHOR_RE.search(second_seg)
+        )
+        if is_intermediate_venue:
+            anchor_tokens = _meaningful_tokens(second_seg)
+
     req_road_match = _NUMBERED_ROAD_RE.search(target_text)
     req_road_num = req_road_match.group(1) if req_road_match else None
+    primary_seg = raw_segments[primary_idx] if raw_segments else target_text
+    wants_street_identity = bool(
+        parsed_query.housenumber is not None or _STREET_SUFFIX_RE.search(primary_seg)
+    )
 
     filtered: List[SearchResult] = []
     for r in results:
@@ -641,6 +977,8 @@ def _filter_incoherent_results(
                 r.address_components.street if r.address_components else None,
                 r.address_components.district if r.address_components else None,
                 r.address_components.neighbourhood if r.address_components else None,
+                r.address_components.city if r.address_components else None,
+                r.address_components.lga if r.address_components else None,
             ]
             if p
         )
@@ -652,11 +990,50 @@ def _filter_incoherent_results(
             if r.category not in ("neighbourhood",) and not re.search(rf"\b{re.escape(req_road_num)}\b", cand_full):
                 continue
 
-        # 2. Require meaningful fuzzy overlap with the primary street / estate / landmark name
+        # 2. Reject wrong-street candidates when the user explicitly queried a street or numbered address
+        #    (e.g., building '5' on 'Wood Dove Drive' inside district 'Chevron' for 'Plot 5, Chevron Drive').
+        #    Numbered Festac roads ('23 Road') are validated strictly by step 1 above.
+        if wants_street_identity and not req_road_num and (
+            (r.address_components and r.address_components.street)
+            or r.category in ("street", "address")
+            or _result_housenumber(r) is not None
+        ):
+            if not _candidate_matches_street(r, parsed_query.street_part or primary_seg):
+                continue
+
+        # 3. Require meaningful distinctive-token overlap with the primary street/estate/landmark name
+        #    (or strong overlap with a commercial venue/street anchor in multi-part queries)
         if req_tokens:
             cand_tokens = _meaningful_tokens(cand_full)
-            overlap = _best_token_overlap_score(req_tokens, cand_tokens)
-            if overlap < 0.58:
+            primary_ok = _tokens_coherently_match(req_tokens, cand_tokens, min_avg=0.62, min_pair_token=0.55)
+            anchor_ok = (
+                _tokens_coherently_match(anchor_tokens, cand_tokens, min_avg=0.72, min_pair_token=0.65)
+                if anchor_tokens
+                else False
+            )
+            if not primary_ok and not anchor_ok:
+                continue
+
+        # 4. Enforce explicit Lagos locality constraints (e.g., 'Isolo' in 'Jakande Estate, Isolo'
+        #    must reject Mile 2 / Amuwo Odofin and Lekki / Eti-Osa results).
+        if parsed_query.explicit_localities:
+            if not all(_candidate_matches_locality(r, loc, cand_full) for loc in parsed_query.explicit_localities):
+                continue
+
+        # 5. Guard against false Lagos homonym substitution when the query includes an explicit
+        #    trailing geographic qualifier outside our Lagos anchor list (e.g. 'Boise, Idaho').
+        unrecognized_qualifiers = extract_unrecognized_trailing_qualifiers(parsed_query.cleaned)
+        if unrecognized_qualifiers:
+            cand_tokens_all = _meaningful_tokens(cand_full)
+            qualifier_missing = False
+            for qual in unrecognized_qualifiers:
+                q_tokens = _meaningful_tokens(qual)
+                if q_tokens and not _tokens_coherently_match(
+                    q_tokens, cand_tokens_all, min_avg=0.78, min_pair_token=0.72
+                ):
+                    qualifier_missing = True
+                    break
+            if qualifier_missing:
                 continue
 
         filtered.append(r)
@@ -724,19 +1101,22 @@ def _apply_honesty_metadata(
             and not _STREET_SUFFIX_RE.search(parsed_query.cleaned)
             and not _ENTRANCE_NAME_RE.search(parsed_query.cleaned)
         )
+        is_locality_only = _is_locality_only_query(parsed_query)
         req_road_match = _NUMBERED_ROAD_RE.search(parsed_query.cleaned)
         unmatched_numbered_road = bool(
             req_road_match
             and not re.search(rf"\b{re.escape(req_road_match.group(1))}\b", r.name or "")
         )
 
-        if is_estate_or_campus_query or unmatched_numbered_road:
+        if is_estate_or_campus_query or is_locality_only or unmatched_numbered_road:
             r.is_exact = False
-            r.confidence = "medium" if r.precision in ("building", "street") else "low"
+            r.confidence = "medium" if r.precision in ("neighbourhood", "building", "street") else "low"
             r.needs_pin_confirmation = True
             if not r.precision_note:
                 r.precision_note = (
-                    "Broad estate, campus, or area match — place the pin at your exact gate or building on the map."
+                    PRECISION_NOTES["neighbourhood"]
+                    if is_locality_only
+                    else "Broad estate, campus, or area match — place the pin at your exact gate or building on the map."
                 )
         elif r.precision == "entrance":
             r.is_exact = not spelling_corrected
@@ -834,19 +1214,6 @@ def _postprocess_housenumber_results(
                 f"No exact building number was found on {provider_label} for '{requested}'; "
                 f"showing street or area match for {target_street}. Drag the pin on the map to your exact gate or building."
             )
-        # If query is a pure estate/GRA/campus area query (no house number, no street suffix),
-        # prefer neighbourhood/area results over an arbitrary numbered building inside that estate.
-        if (
-            not requested
-            and results
-            and _ESTATE_OR_CAMPUS_QUERY_RE.search(parsed_query.cleaned)
-            and not _STREET_SUFFIX_RE.search(parsed_query.cleaned)
-            and not _ENTRANCE_NAME_RE.search(parsed_query.cleaned)
-        ):
-            area_hits = [r for r in results if r.precision in ("neighbourhood", "street")]
-            if area_hits:
-                results = area_hits + [r for r in results if r not in area_hits]
-
     elif dropped_housenumber and results and requested:
         note = (
             f"No exact building number was found on {provider_label} for '{requested}'; "
@@ -854,6 +1221,24 @@ def _postprocess_housenumber_results(
         )
     elif spelling_corrected and results:
         note = f"Matched spelling variation ({results[0].name}) — confirm the exact pin on the map."
+
+    # If query is a pure estate/GRA/campus or neighbourhood/locality area query (no house number,
+    # no street suffix, no entrance), prefer neighbourhood/area results over arbitrary interior buildings.
+    if (
+        not requested
+        and results
+        and (
+            (
+                _ESTATE_OR_CAMPUS_QUERY_RE.search(parsed_query.cleaned)
+                and not _STREET_SUFFIX_RE.search(parsed_query.cleaned)
+                and not _ENTRANCE_NAME_RE.search(parsed_query.cleaned)
+            )
+            or _is_locality_only_query(parsed_query)
+        )
+    ):
+        area_hits = [r for r in results if r.precision in ("neighbourhood", "area_centroid", "street")]
+        if area_hits:
+            results = area_hits + [r for r in results if r not in area_hits]
 
     _apply_honesty_metadata(
         results,
@@ -881,6 +1266,11 @@ class GeocodingOutcome:
     spelling_corrected: Optional[bool] = None
     # Internal circuit-breaker hint: True for connection refused / 5xx / 401 / 404
     hard_failure: bool = False
+    # True when results came ONLY from a coarse estate/locality area fallback
+    used_area_fallback: bool = False
+    # Authoritative Lagos service-area enforcement flags
+    outside_service_area: bool = False
+    outside_service_area_message: Optional[str] = None
 
 
 @dataclass
@@ -889,6 +1279,8 @@ class ReverseGeocodingOutcome:
     provider: str = "photon_osm"
     status: str = "ok"
     attribution: Optional[str] = None
+    outside_service_area: bool = False
+    outside_service_area_message: Optional[str] = None
 
 
 class _TTLCache:
@@ -1180,6 +1572,7 @@ class PhotonGeocodingProvider(GeocodingProvider):
 
     provider_id = "photon_osm"
     attribution = PHOTON_ATTRIBUTION
+    _supports_deadline = True
 
     def __init__(
         self,
@@ -1216,13 +1609,16 @@ class PhotonGeocodingProvider(GeocodingProvider):
         self._cache.clear()
         self._limiter.reset()
 
-    def _parse_features(
-        self, features: List[Dict[str, Any]], raw_query: str = "", limit: int = 8
-    ) -> List[SearchResult]:
+    def _parse_features_with_audit(
+        self,
+        features: List[Dict[str, Any]],
+        raw_query: str = "",
+        limit: int = 8,
+        *,
+        enforce_sw_bounds: bool = True,
+    ) -> Tuple[List[SearchResult], int]:
         lagos_results: List[SearchResult] = []
-        sw_results: List[SearchResult] = []
-        ng_results: List[SearchResult] = []
-        wants_lagos = "lagos" in (raw_query or "").lower()
+        rejected_outside_count = 0
 
         for feat in features:
             geom = feat.get("geometry") or {}
@@ -1235,16 +1631,14 @@ class PhotonGeocodingProvider(GeocodingProvider):
             except (TypeError, ValueError):
                 continue
 
+            validation = validate_service_area_point(lat, lng)
+            if not validation.is_valid:
+                if validation.status == STATUS_OUTSIDE_SERVICE_AREA:
+                    rejected_outside_count += 1
+                if enforce_sw_bounds:
+                    continue
+
             props = feat.get("properties") or {}
-            country = (_clean_text(props.get("country")) or "").lower()
-            countrycode = (_clean_text(props.get("countrycode")) or "").upper()
-            in_sw = _is_in_sw_nigeria(lat, lng)
-            in_ng = in_sw or country == "nigeria" or countrycode == "NG" or _is_in_nigeria(lat, lng)
-
-            # Discard unrelated overseas matches (e.g. Victoria Island, Canada)
-            if not in_ng:
-                continue
-
             category, primary, subtitle, precision = _classify_photon_feature(props, raw_query)
             osm_type = _clean_text(props.get("osm_type")) or "X"
             osm_id = props.get("osm_id")
@@ -1280,26 +1674,27 @@ class PhotonGeocodingProvider(GeocodingProvider):
                 address_components=components,
                 is_transit_stop=False,
                 bus_stop_id=None,
+                service_area_status=validation.status,
             )
+            lagos_results.append(result)
 
-            is_lagos_metro = (
-                (components.state or "").strip().lower() == "lagos"
-                or (6.25 <= lat <= 6.75 and 2.70 <= lng <= 4.35)
-            )
-            if is_lagos_metro:
-                lagos_results.append(result)
-            elif in_sw:
-                sw_results.append(result)
-            else:
-                ng_results.append(result)
+        return self._deduplicate_external(lagos_results)[:limit], rejected_outside_count
 
-        if wants_lagos and lagos_results:
-            ordered = lagos_results
-        elif lagos_results or sw_results:
-            ordered = lagos_results + sw_results
-        else:
-            ordered = ng_results
-        return self._deduplicate_external(ordered)[:limit]
+    def _parse_features(
+        self,
+        features: List[Dict[str, Any]],
+        raw_query: str = "",
+        limit: int = 8,
+        *,
+        enforce_sw_bounds: bool = True,
+    ) -> List[SearchResult]:
+        results, _ = self._parse_features_with_audit(
+            features,
+            raw_query=raw_query,
+            limit=limit,
+            enforce_sw_bounds=enforce_sw_bounds,
+        )
+        return results
 
     @staticmethod
     def _deduplicate_external(items: List[SearchResult]) -> List[SearchResult]:
@@ -1312,6 +1707,7 @@ class PhotonGeocodingProvider(GeocodingProvider):
         lat: Optional[float] = None,
         lng: Optional[float] = None,
         limit: int = 8,
+        deadline: Optional[float] = None,
     ) -> GeocodingOutcome:
         cleaned = re.sub(r"\s+", " ", (query or "").strip())
         if len(cleaned) < 3:
@@ -1329,26 +1725,58 @@ class PhotonGeocodingProvider(GeocodingProvider):
             return cached
 
         parsed_query = parse_address_query(cleaned)
+        if parsed_query.is_incomplete_subunit:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=INCOMPLETE_SUBUNIT_NOTE,
+            )
+        outside_intent = detect_out_of_lagos_intent(cleaned)
+        if outside_intent.is_outside:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=outside_intent.message,
+                outside_service_area=True,
+                outside_service_area_message=outside_intent.message,
+            )
         matched_query = cleaned
         dropped_housenumber = False
         spelling_corrected = False
         area_fallback = False
+        outside_rejected_total = 0
 
         # 1. Primary query (use spelling-normalized first only when a clear typo was corrected,
         #    while still checking exact query first if no typo was detected)
-        deadline = time.monotonic() + min(float(self.timeout_seconds), 5.5)
+        local_deadline = time.monotonic() + min(float(self.timeout_seconds), 4.5)
+        effective_deadline = min(local_deadline, deadline) if deadline is not None else local_deadline
+        if time.monotonic() >= effective_deadline:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="unavailable",
+                message="Address search timed out before upstream lookup.",
+                attribution=self.attribution,
+            )
         primary_text = (
             parsed_query.spelling_normalized
             if (parsed_query.spelling_changed and parsed_query.spelling_normalized)
             else cleaned
         )
-        fetched = self._fetch_features(primary_text, bias_lat, bias_lng, limit)
+        fetched = self._fetch_features(
+            primary_text, bias_lat, bias_lng, limit, deadline=effective_deadline
+        )
         if isinstance(fetched, GeocodingOutcome):
             return fetched  # rate_limited / unavailable (never cached)
-        results = _filter_incoherent_results(
-            parsed_query,
-            self._parse_features(fetched, raw_query=primary_text, limit=limit),
+        parsed_primary, rej_primary = self._parse_features_with_audit(
+            fetched, raw_query=primary_text, limit=limit
         )
+        outside_rejected_total += rej_primary
+        results = _filter_incoherent_results(parsed_query, parsed_primary)
         if results:
             matched_query = primary_text
             spelling_corrected = parsed_query.spelling_changed and primary_text.lower() != cleaned.lower()
@@ -1369,17 +1797,20 @@ class PhotonGeocodingProvider(GeocodingProvider):
             for variant_text, dropped in _select_fallback_variants(
                 parsed_query, primary_text, max_variants=2
             ):
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= effective_deadline:
                     break
-                fetched_variant = self._fetch_features(variant_text, bias_lat, bias_lng, limit)
+                fetched_variant = self._fetch_features(
+                    variant_text, bias_lat, bias_lng, limit, deadline=effective_deadline
+                )
                 if isinstance(fetched_variant, GeocodingOutcome):
                     if results:
                         break
                     return fetched_variant
-                variant_results = _filter_incoherent_results(
-                    parsed_query,
-                    self._parse_features(fetched_variant, raw_query=variant_text, limit=limit),
+                parsed_var, rej_var = self._parse_features_with_audit(
+                    fetched_variant, raw_query=variant_text, limit=limit
                 )
+                outside_rejected_total += rej_var
+                variant_results = _filter_incoherent_results(parsed_query, parsed_var)
                 if variant_results:
                     if not results:
                         results = variant_results
@@ -1393,12 +1824,17 @@ class PhotonGeocodingProvider(GeocodingProvider):
 
         # 3. Estate / neighbourhood area fallback ONLY if street/address lookup yielded zero results
         #    and the user explicitly included a real Lagos estate/area (never bare "Lagos")
-        if not results and parsed_query.area_fallback_variants and time.monotonic() < deadline:
+        if not results and parsed_query.area_fallback_variants and time.monotonic() < effective_deadline:
             for area_text in parsed_query.area_fallback_variants[:1]:
-                fetched_area = self._fetch_features(area_text, bias_lat, bias_lng, limit)
+                fetched_area = self._fetch_features(
+                    area_text, bias_lat, bias_lng, limit, deadline=effective_deadline
+                )
                 if isinstance(fetched_area, GeocodingOutcome):
                     break
-                area_results = self._parse_features(fetched_area, raw_query=area_text, limit=limit)
+                area_results, rej_area = self._parse_features_with_audit(
+                    fetched_area, raw_query=area_text, limit=limit
+                )
+                outside_rejected_total += rej_area
                 if area_results:
                     results = area_results[:3]
                     matched_query = area_text
@@ -1416,31 +1852,66 @@ class PhotonGeocodingProvider(GeocodingProvider):
             provider_label="OpenStreetMap",
         )
 
+        only_outside = bool(not results and outside_rejected_total > 0)
+        outside_msg = (
+            "Matching locations were found outside Lagos State. "
+            "Rydr currently supports journeys within Lagos State only."
+            if only_outside
+            else None
+        )
         outcome = GeocodingOutcome(
             results=results[:limit],
             provider=self.provider_id,
             status="ok",
             attribution=self.attribution,
-            resolution_note=note,
+            resolution_note=outside_msg if only_outside else note,
             matched_query=matched_query if matched_query != cleaned else None,
             housenumber_requested=parsed_query.housenumber,
             housenumber_matched=hn_matched,
             spelling_corrected=spelling_corrected if results else None,
+            used_area_fallback=area_fallback,
+            outside_service_area=only_outside,
+            outside_service_area_message=outside_msg,
         )
         self._cache.set(cache_key, outcome, self.cache_ttl_seconds)
         return outcome
 
+    def resolve_address(
+        self,
+        query: str,
+        *,
+        lat: Optional[float] = None,
+        lng: Optional[float] = None,
+        limit: int = 8,
+        deadline: Optional[float] = None,
+    ) -> GeocodingOutcome:
+        return self.autocomplete(query, lat=lat, lng=lng, limit=limit, deadline=deadline)
+
     def _fetch_features(
-        self, query_text: str, bias_lat: float, bias_lng: float, limit: int
+        self,
+        query_text: str,
+        bias_lat: float,
+        bias_lng: float,
+        limit: int,
+        deadline: Optional[float] = None,
     ) -> "List[Dict[str, Any]] | GeocodingOutcome":
         """
-        Performs one rate-limited, cached upstream Photon request. Returns the raw GeoJSON feature
-        list, or a terminal GeocodingOutcome when the provider is throttled / unavailable.
+        Performs one rate-limited, cached upstream Photon request restricted to the
+        Greater Lagos / SW Nigeria bounding box so global OSM hits cannot crowd out Lagos results.
         """
         raw_cache_key = f"raw:{query_text.lower()}:{bias_lat:.2f},{bias_lng:.2f}"
         cached_raw = self._cache.get(raw_cache_key)
         if cached_raw is not None:
             return cached_raw
+
+        if deadline is not None and time.monotonic() >= deadline:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="unavailable",
+                message="Address search timed out before upstream lookup.",
+                attribution=self.attribution,
+            )
 
         if not self._limiter.allow():
             logger.warning("Photon autocomplete rate limit reached; returning local results only.")
@@ -1452,10 +1923,12 @@ class PhotonGeocodingProvider(GeocodingProvider):
                 attribution=self.attribution,
             )
 
+        lagos_bounds = get_service_area_bounds()
         params = {
             "q": query_text,
             "lat": f"{bias_lat:.5f}",
             "lon": f"{bias_lng:.5f}",
+            "bbox": lagos_bounds.as_photon_bbox(),
             "limit": str(min(max(limit * 2, 10), 18)),
             "lang": "en",
         }
@@ -1464,16 +1937,24 @@ class PhotonGeocodingProvider(GeocodingProvider):
             "Accept": "application/json",
         }
 
+        remaining = (deadline - time.monotonic()) if deadline is not None else float(self.timeout_seconds)
+        read_timeout = min(float(self.timeout_seconds), 4.0, max(0.8, remaining))
+        connect_timeout = min(3.0, read_timeout)
+
         try:
             shared_client = self._get_http_client()
             resp = None
             for attempt in range(2):
                 try:
                     if shared_client is not None:
-                        resp = shared_client.get(f"{self.base_url}/api/", params=params, headers=headers)
+                        resp = shared_client.get(
+                            f"{self.base_url}/api/",
+                            params=params,
+                            headers=headers,
+                            timeout=httpx.Timeout(read_timeout, connect=connect_timeout),
+                        )
                     else:
-                        read_timeout = min(float(self.timeout_seconds), 5.0)
-                        with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=3.5)) as client:
+                        with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=connect_timeout)) as client:
                             resp = client.get(f"{self.base_url}/api/", params=params, headers=headers)
                     break
                 except httpx.RemoteProtocolError:
@@ -1509,6 +1990,17 @@ class PhotonGeocodingProvider(GeocodingProvider):
         return features
 
     def reverse(self, lat: float, lng: float) -> ReverseGeocodingOutcome:
+        validation = validate_service_area_point(lat, lng)
+        if not validation.is_valid:
+            return ReverseGeocodingOutcome(
+                result=None,
+                provider=self.provider_id,
+                status=validation.status,
+                attribution=self.attribution,
+                outside_service_area=(validation.status == STATUS_OUTSIDE_SERVICE_AREA),
+                outside_service_area_message=validation.message,
+            )
+
         cache_key = f"rev:{lat:.4f},{lng:.4f}"
         cached = self._cache.get(cache_key)
         if cached is not None:
@@ -1552,7 +2044,7 @@ class PhotonGeocodingProvider(GeocodingProvider):
             )
 
         features = payload.get("features") if isinstance(payload, dict) else []
-        parsed = self._parse_features(features or [], raw_query="", limit=1)
+        parsed = self._parse_features(features or [], raw_query="", limit=1, enforce_sw_bounds=False)
         result = parsed[0] if parsed else None
         if result is not None:
             # Preserve the exact user-pinned coordinates while keeping the resolved address details
@@ -1575,6 +2067,7 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
 
     provider_id = "openrouteservice_pelias"
     attribution = ORS_PELIAS_ATTRIBUTION
+    _supports_deadline = True
 
     def __init__(
         self,
@@ -1609,16 +2102,30 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
                 )
             return self._http_client
 
-    def _parse_pelias_features(
-        self, features: List[Dict[str, Any]], limit: int = 8
-    ) -> List[SearchResult]:
+    def _parse_pelias_features_with_audit(
+        self,
+        features: List[Dict[str, Any]],
+        limit: int = 8,
+        *,
+        enforce_service_area: bool = True,
+    ) -> Tuple[List[SearchResult], int]:
         results: List[SearchResult] = []
+        rejected_outside_count = 0
         for feat in features:
             geom = feat.get("geometry") or {}
             coords = geom.get("coordinates") or []
             if len(coords) < 2:
                 continue
-            lng, lat = float(coords[0]), float(coords[1])
+            try:
+                lng, lat = float(coords[0]), float(coords[1])
+            except (TypeError, ValueError):
+                continue
+            validation = validate_service_area_point(lat, lng)
+            if not validation.is_valid:
+                if validation.status == STATUS_OUTSIDE_SERVICE_AREA:
+                    rejected_outside_count += 1
+                if enforce_service_area:
+                    continue
             props = feat.get("properties") or {}
             layer = (_clean_text(props.get("layer")) or "").lower()
             name = _clean_text(props.get("name")) or _clean_text(props.get("label")) or "Location"
@@ -1691,9 +2198,22 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
                     ),
                     is_transit_stop=False,
                     bus_stop_id=None,
+                    service_area_status=validation.status,
                 )
             )
-        return _deduplicate_external_results(results)[:limit]
+        return _deduplicate_external_results(results)[:limit], rejected_outside_count
+
+    def _parse_pelias_features(
+        self,
+        features: List[Dict[str, Any]],
+        limit: int = 8,
+        *,
+        enforce_service_area: bool = True,
+    ) -> List[SearchResult]:
+        parsed, _ = self._parse_pelias_features_with_audit(
+            features, limit=limit, enforce_service_area=enforce_service_area
+        )
+        return parsed
 
     def autocomplete(
         self,
@@ -1702,6 +2222,7 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
         lat: Optional[float] = None,
         lng: Optional[float] = None,
         limit: int = 8,
+        deadline: Optional[float] = None,
     ) -> GeocodingOutcome:
         if not self.api_key:
             return GeocodingOutcome(
@@ -1715,12 +2236,40 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
         cleaned = re.sub(r"\s+", " ", (query or "").strip())
         if len(cleaned) < 3:
             return GeocodingOutcome(results=[], provider=self.provider_id, status="ok", attribution=self.attribution)
+        if is_pure_subunit_query(cleaned):
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=INCOMPLETE_SUBUNIT_NOTE,
+            )
+        outside_intent = detect_out_of_lagos_intent(cleaned)
+        if outside_intent.is_outside:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=outside_intent.message,
+                outside_service_area=True,
+                outside_service_area_message=outside_intent.message,
+            )
 
         bias_lat, bias_lng = _resolve_bias_point(lat, lng)
         cache_key = f"ors-ac:{cleaned.lower()}:{bias_lat:.2f},{bias_lng:.2f}:{limit}"
         cached = self._cache.get(cache_key)
         if cached is not None:
             return cached
+
+        if deadline is not None and time.monotonic() >= deadline:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="unavailable",
+                message="Address search timed out before fallback lookup.",
+                attribution=self.attribution,
+            )
 
         if not self._limiter.allow():
             return GeocodingOutcome(
@@ -1731,13 +2280,19 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
                 attribution=self.attribution,
             )
 
+        remaining = (deadline - time.monotonic()) if deadline is not None else float(self.timeout_seconds)
+        read_timeout = min(float(self.timeout_seconds), 4.5, max(0.8, remaining))
+        connect_timeout = min(3.0, read_timeout)
+
         try:
             shared_client = self._get_http_client()
+            lagos_bounds = get_service_area_bounds()
             params = {
                 "text": cleaned,
                 "focus.point.lat": f"{bias_lat:.5f}",
                 "focus.point.lon": f"{bias_lng:.5f}",
                 "boundary.country": "NGA",
+                **lagos_bounds.as_pelias_rect_params(),
                 "size": str(limit),
             }
             headers = {
@@ -1746,10 +2301,14 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
                 "Accept": "application/json",
             }
             if shared_client is not None:
-                resp = shared_client.get(f"{self.base_url}/autocomplete", params=params, headers=headers)
+                resp = shared_client.get(
+                    f"{self.base_url}/autocomplete",
+                    params=params,
+                    headers=headers,
+                    timeout=httpx.Timeout(read_timeout, connect=connect_timeout),
+                )
             else:
-                read_timeout = min(float(self.timeout_seconds), 5.0)
-                with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=3.5)) as client:
+                with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=connect_timeout)) as client:
                     resp = client.get(f"{self.base_url}/autocomplete", params=params, headers=headers)
             if resp.status_code in (403, 429):
                 return GeocodingOutcome(
@@ -1773,10 +2332,10 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
             )
 
         parsed_query = parse_address_query(cleaned)
-        parsed = _filter_incoherent_results(
-            parsed_query,
-            self._parse_pelias_features((payload or {}).get("features") or [], limit=limit),
+        parsed_raw, outside_rejected = self._parse_pelias_features_with_audit(
+            (payload or {}).get("features") or [], limit=limit
         )
+        parsed = _filter_incoherent_results(parsed_query, parsed_raw)
         parsed, hn_matched, note = _postprocess_housenumber_results(
             parsed,
             parsed_query,
@@ -1785,19 +2344,38 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
             area_fallback=False,
             provider_label="OpenStreetMap",
         )
+        only_outside = bool(not parsed and outside_rejected > 0)
+        outside_msg = (
+            "Matching locations were found outside Lagos State. "
+            "Rydr currently supports journeys within Lagos State only."
+            if only_outside
+            else None
+        )
         outcome = GeocodingOutcome(
             results=parsed[:limit],
             provider=self.provider_id,
             status="ok",
             attribution=self.attribution,
-            resolution_note=note,
+            resolution_note=outside_msg if only_outside else note,
             housenumber_requested=parsed_query.housenumber,
             housenumber_matched=hn_matched,
+            outside_service_area=only_outside,
+            outside_service_area_message=outside_msg,
         )
         self._cache.set(cache_key, outcome, self.cache_ttl_seconds)
         return outcome
 
     def reverse(self, lat: float, lng: float) -> ReverseGeocodingOutcome:
+        validation = validate_service_area_point(lat, lng)
+        if not validation.is_valid:
+            return ReverseGeocodingOutcome(
+                result=None,
+                provider=self.provider_id,
+                status=validation.status,
+                attribution=self.attribution,
+                outside_service_area=(validation.status == STATUS_OUTSIDE_SERVICE_AREA),
+                outside_service_area_message=validation.message,
+            )
         if not self.api_key:
             return ReverseGeocodingOutcome(result=None, provider=self.provider_id, status="unavailable", attribution=self.attribution)
         cache_key = f"ors-rev:{lat:.4f},{lng:.4f}"
@@ -1838,6 +2416,7 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
         lat: Optional[float] = None,
         lng: Optional[float] = None,
         limit: int = 8,
+        deadline: Optional[float] = None,
     ) -> GeocodingOutcome:
         if not self.api_key:
             return GeocodingOutcome(
@@ -1852,6 +2431,25 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
         cleaned = parsed_query.cleaned
         if len(cleaned) < 3:
             return GeocodingOutcome(results=[], provider=self.provider_id, status="ok", attribution=self.attribution)
+        if parsed_query.is_incomplete_subunit:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=INCOMPLETE_SUBUNIT_NOTE,
+            )
+        outside_intent = detect_out_of_lagos_intent(cleaned)
+        if outside_intent.is_outside:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=outside_intent.message,
+                outside_service_area=True,
+                outside_service_area_message=outside_intent.message,
+            )
 
         bias_lat, bias_lng = _resolve_bias_point(lat, lng)
         cache_key = f"ors-search:{cleaned.lower()}:{bias_lat:.2f},{bias_lng:.2f}:{limit}"
@@ -1882,10 +2480,20 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
         matched_query: Optional[str] = None
         dropped_hn = False
         area_fallback = False
-        deadline = time.monotonic() + min(float(self.timeout_seconds), 5.5)
+        outside_rejected_total = 0
+        local_deadline = time.monotonic() + min(float(self.timeout_seconds), 4.5)
+        effective_deadline = min(local_deadline, deadline) if deadline is not None else local_deadline
 
         for idx, (attempt_text, was_dropped) in enumerate(selected_attempts):
-            if idx > 0 and time.monotonic() >= deadline:
+            if time.monotonic() >= effective_deadline:
+                if idx == 0:
+                    return GeocodingOutcome(
+                        results=[],
+                        provider=self.provider_id,
+                        status="unavailable",
+                        message="Address search timed out before fallback lookup.",
+                        attribution=self.attribution,
+                    )
                 break
 
             if not self._limiter.allow():
@@ -1897,13 +2505,19 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
                     attribution=self.attribution,
                 )
 
+            remaining = effective_deadline - time.monotonic()
+            read_timeout = min(float(self.timeout_seconds), 4.5, max(0.8, remaining))
+            connect_timeout = min(3.0, read_timeout)
+
             try:
                 shared_client = self._get_http_client()
+                lagos_bounds = get_service_area_bounds()
                 params = {
                     "text": attempt_text,
                     "focus.point.lat": f"{bias_lat:.5f}",
                     "focus.point.lon": f"{bias_lng:.5f}",
                     "boundary.country": "NGA",
+                    **lagos_bounds.as_pelias_rect_params(),
                     "size": str(limit),
                 }
                 headers = {
@@ -1912,10 +2526,14 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
                     "Accept": "application/json",
                 }
                 if shared_client is not None:
-                    resp = shared_client.get(f"{self.base_url}/search", params=params, headers=headers)
+                    resp = shared_client.get(
+                        f"{self.base_url}/search",
+                        params=params,
+                        headers=headers,
+                        timeout=httpx.Timeout(read_timeout, connect=connect_timeout),
+                    )
                 else:
-                    read_timeout = min(float(self.timeout_seconds), 6.0)
-                    with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=3.5)) as client:
+                    with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=connect_timeout)) as client:
                         resp = client.get(f"{self.base_url}/search", params=params, headers=headers)
                 if resp.status_code in (403, 429):
                     return GeocodingOutcome(
@@ -1938,10 +2556,11 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
                     hard_failure=_is_hard_provider_error(exc),
                 )
 
-            parsed = _filter_incoherent_results(
-                parsed_query,
-                self._parse_pelias_features((payload or {}).get("features") or [], limit=limit),
+            parsed_raw, rej_count = self._parse_pelias_features_with_audit(
+                (payload or {}).get("features") or [], limit=limit
             )
+            outside_rejected_total += rej_count
+            parsed = _filter_incoherent_results(parsed_query, parsed_raw)
             if parsed:
                 results = parsed
                 matched_query = attempt_text
@@ -1960,16 +2579,26 @@ class OpenRouteServicePeliasProvider(GeocodingProvider):
             provider_label="OpenStreetMap",
         )
 
+        only_outside = bool(not results and outside_rejected_total > 0)
+        outside_msg = (
+            "Matching locations were found outside Lagos State. "
+            "Rydr currently supports journeys within Lagos State only."
+            if only_outside
+            else None
+        )
         outcome = GeocodingOutcome(
             results=results[:limit],
             provider=self.provider_id,
             status="ok",
             attribution=self.attribution,
-            resolution_note=note,
+            resolution_note=outside_msg if only_outside else note,
             matched_query=matched_query if matched_query and matched_query != cleaned else None,
             housenumber_requested=parsed_query.housenumber,
             housenumber_matched=hn_matched,
             spelling_corrected=spelling_corrected if results else None,
+            used_area_fallback=area_fallback,
+            outside_service_area=only_outside,
+            outside_service_area_message=outside_msg,
         )
         self._cache.set(cache_key, outcome, self.cache_ttl_seconds)
         return outcome
@@ -1985,6 +2614,7 @@ class NominatimGeocodingProvider(GeocodingProvider):
 
     provider_id = "nominatim_osm"
     attribution = "OpenStreetMap Nominatim (ODbL)"
+    _supports_deadline = True
 
     def __init__(
         self,
@@ -2018,15 +2648,19 @@ class NominatimGeocodingProvider(GeocodingProvider):
     def clear_cache(self) -> None:
         self._cache.clear()
 
-    def _respect_rate_limit(self) -> None:
+    def _respect_rate_limit(self, deadline: Optional[float] = None) -> bool:
         if self.min_interval_seconds <= 0:
-            return
+            return True
         with self._req_lock:
             now = time.monotonic()
             elapsed = now - self._last_request_ts
             if self._last_request_ts > 0 and elapsed < self.min_interval_seconds:
-                time.sleep(self.min_interval_seconds - elapsed)
+                wait_s = self.min_interval_seconds - elapsed
+                if deadline is not None and (now + wait_s) >= deadline:
+                    return False
+                time.sleep(wait_s)
             self._last_request_ts = time.monotonic()
+            return True
 
     @staticmethod
     def _classify_item(item: Dict[str, Any]) -> Tuple[str, str, str]:
@@ -2058,25 +2692,37 @@ class NominatimGeocodingProvider(GeocodingProvider):
             return "street", "Street", "street"
         return "place", "Place", "area_centroid"
 
-    def _parse_nominatim_items(self, items: List[Dict[str, Any]], limit: int) -> List[SearchResult]:
+    def _parse_nominatim_items_with_audit(
+        self,
+        items: List[Dict[str, Any]],
+        limit: int,
+        *,
+        enforce_sw_bounds: bool = True,
+    ) -> Tuple[List[SearchResult], int]:
         results: List[SearchResult] = []
         seen_ids: set[str] = set()
+        rejected_outside_count = 0
         for item in items:
             try:
                 lat = float(item["lat"])
                 lng = float(item["lon"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if not _is_in_nigeria(lat, lng):
-                continue
+            validation = validate_service_area_point(lat, lng)
+            if not validation.is_valid:
+                if validation.status == STATUS_OUTSIDE_SERVICE_AREA:
+                    rejected_outside_count += 1
+                if enforce_sw_bounds:
+                    continue
 
             addr = item.get("address") or {}
             housenumber = _clean_text(addr.get("house_number"))
             street = _clean_text(addr.get("road") or addr.get("pedestrian") or addr.get("footway"))
             district = _clean_text(addr.get("neighbourhood") or addr.get("suburb") or addr.get("quarter"))
-            city = _clean_text(addr.get("city") or addr.get("town") or addr.get("village")) or "Lagos"
+            city = _clean_text(addr.get("city") or addr.get("town") or addr.get("village"))
             lga = _clean_text(addr.get("county") or addr.get("state_district"))
-            state = _clean_text(addr.get("state")) or "Lagos"
+            state = _clean_text(addr.get("state"))
+            country = _clean_text(addr.get("country")) or "Nigeria"
             display_name = _clean_text(item.get("display_name")) or ""
             primary_part = _clean_text(item.get("name"))
 
@@ -2088,15 +2734,15 @@ class NominatimGeocodingProvider(GeocodingProvider):
             elif street:
                 name = street
             else:
-                name = display_name.split(",")[0].strip() if display_name else "Lagos location"
+                name = display_name.split(",")[0].strip() if display_name else "Location"
 
             subtitle = _join_unique_parts([
                 street if street and street.lower() not in name.lower() else None,
                 district,
                 lga,
-                city if not district or city.lower() != district.lower() else None,
-                state if state.lower() != city.lower() else None,
-            ]) or "Lagos, Nigeria"
+                city if city and (not district or city.lower() != district.lower()) else None,
+                state if state and (not city or state.lower() != city.lower()) else None,
+            ]) or country
 
             osm_id = f"{item.get('osm_type', 'n')}:{item.get('osm_id', f'{lat:.5f},{lng:.5f}')}"
             dedup_key = f"{name.lower()}:{lat:.4f},{lng:.4f}"
@@ -2126,13 +2772,26 @@ class NominatimGeocodingProvider(GeocodingProvider):
                         city=city,
                         lga=lga,
                         state=state,
-                        country=_clean_text(addr.get("country")) or "Nigeria",
+                        country=country,
                     ),
                     is_transit_stop=False,
                     bus_stop_id=None,
+                    service_area_status=validation.status,
                 )
             )
-        return _deduplicate_external_results(results)[:limit]
+        return _deduplicate_external_results(results)[:limit], rejected_outside_count
+
+    def _parse_nominatim_items(
+        self,
+        items: List[Dict[str, Any]],
+        limit: int,
+        *,
+        enforce_sw_bounds: bool = True,
+    ) -> List[SearchResult]:
+        parsed, _ = self._parse_nominatim_items_with_audit(
+            items, limit=limit, enforce_sw_bounds=enforce_sw_bounds
+        )
+        return parsed
 
     def autocomplete(
         self,
@@ -2141,8 +2800,9 @@ class NominatimGeocodingProvider(GeocodingProvider):
         lat: Optional[float] = None,
         lng: Optional[float] = None,
         limit: int = 8,
+        deadline: Optional[float] = None,
     ) -> GeocodingOutcome:
-        return self.resolve_address(query, lat=lat, lng=lng, limit=limit)
+        return self.resolve_address(query, lat=lat, lng=lng, limit=limit, deadline=deadline)
 
     def resolve_address(
         self,
@@ -2151,11 +2811,31 @@ class NominatimGeocodingProvider(GeocodingProvider):
         lat: Optional[float] = None,
         lng: Optional[float] = None,
         limit: int = 8,
+        deadline: Optional[float] = None,
     ) -> GeocodingOutcome:
         parsed_query = parse_address_query(query)
         cleaned = parsed_query.cleaned
-        if len(cleaned) < 4:
+        if len(cleaned) < 3:
             return GeocodingOutcome(results=[], provider=self.provider_id, status="ok", attribution=self.attribution)
+        if parsed_query.is_incomplete_subunit:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=INCOMPLETE_SUBUNIT_NOTE,
+            )
+        outside_intent = detect_out_of_lagos_intent(cleaned)
+        if outside_intent.is_outside:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=outside_intent.message,
+                outside_service_area=True,
+                outside_service_area_message=outside_intent.message,
+            )
 
         bias_lat, bias_lng = _resolve_bias_point(lat, lng)
         cache_key = f"nom:{cleaned.lower()}:{bias_lat:.2f},{bias_lng:.2f}:{limit}"
@@ -2187,7 +2867,9 @@ class NominatimGeocodingProvider(GeocodingProvider):
         matched_query: Optional[str] = None
         dropped_hn = False
         area_fallback = False
-        deadline = time.monotonic() + min(float(self.timeout_seconds), 7.0)
+        outside_rejected_total = 0
+        local_deadline = time.monotonic() + min(float(self.timeout_seconds), 5.0)
+        effective_deadline = min(local_deadline, deadline) if deadline is not None else local_deadline
 
         def _query_nominatim(text: str) -> "List[Dict[str, Any]] | GeocodingOutcome":
             key = text.lower()
@@ -2195,16 +2877,27 @@ class NominatimGeocodingProvider(GeocodingProvider):
             cached_raw = self._cache.get(raw_cache_key)
             if cached_raw is not None:
                 return cached_raw
-            self._respect_rate_limit()
+            if time.monotonic() >= effective_deadline or not self._respect_rate_limit(deadline=effective_deadline):
+                return GeocodingOutcome(
+                    results=[],
+                    provider=self.provider_id,
+                    status="unavailable",
+                    message="Address search timed out before fallback lookup.",
+                    attribution=self.attribution,
+                )
+            remaining = effective_deadline - time.monotonic()
+            read_timeout = min(float(self.timeout_seconds), 4.5, max(0.8, remaining))
+            connect_timeout = min(3.0, read_timeout)
             try:
                 shared_client = self._get_http_client()
+                lagos_bounds = get_service_area_bounds()
                 params = {
                     "q": text,
                     "format": "jsonv2",
                     "addressdetails": "1",
                     "countrycodes": "ng",
-                    "viewbox": "2.6,6.8,4.0,6.2",
-                    "bounded": "0",
+                    "viewbox": lagos_bounds.as_nominatim_viewbox(),
+                    "bounded": "1",
                     "limit": str(max(limit, 6)),
                 }
                 headers = {
@@ -2212,10 +2905,14 @@ class NominatimGeocodingProvider(GeocodingProvider):
                     "Accept": "application/json",
                 }
                 if shared_client is not None:
-                    resp = shared_client.get(f"{self.base_url}/search", params=params, headers=headers)
+                    resp = shared_client.get(
+                        f"{self.base_url}/search",
+                        params=params,
+                        headers=headers,
+                        timeout=httpx.Timeout(read_timeout, connect=connect_timeout),
+                    )
                 else:
-                    read_timeout = min(float(self.timeout_seconds), 6.0)
-                    with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=3.5)) as client:
+                    with httpx.Client(timeout=httpx.Timeout(read_timeout, connect=connect_timeout)) as client:
                         resp = client.get(f"{self.base_url}/search", params=params, headers=headers)
                 if resp.status_code == 429:
                     return GeocodingOutcome(
@@ -2241,15 +2938,14 @@ class NominatimGeocodingProvider(GeocodingProvider):
                 )
 
         for idx, (attempt_text, was_dropped) in enumerate(selected_attempts):
-            if idx > 0 and time.monotonic() >= deadline:
+            if idx > 0 and time.monotonic() >= effective_deadline:
                 break
             raw_or_err = _query_nominatim(attempt_text)
             if isinstance(raw_or_err, GeocodingOutcome):
                 return raw_or_err
-            parsed = _filter_incoherent_results(
-                parsed_query,
-                self._parse_nominatim_items(raw_or_err or [], limit=limit),
-            )
+            parsed_raw, rej_count = self._parse_nominatim_items_with_audit(raw_or_err or [], limit=limit)
+            outside_rejected_total += rej_count
+            parsed = _filter_incoherent_results(parsed_query, parsed_raw)
             if parsed:
                 results = parsed
                 matched_query = attempt_text
@@ -2257,12 +2953,13 @@ class NominatimGeocodingProvider(GeocodingProvider):
                 break
 
         # Estate / neighbourhood fallback when street isn't indexed but estate/area exists
-        if not results and parsed_query.area_fallback_variants and time.monotonic() < deadline:
+        if not results and parsed_query.area_fallback_variants and time.monotonic() < effective_deadline:
             for area_text in parsed_query.area_fallback_variants[:1]:
                 raw_area = _query_nominatim(area_text)
                 if isinstance(raw_area, GeocodingOutcome):
                     break
-                parsed_area = self._parse_nominatim_items(raw_area or [], limit=3)
+                parsed_area, rej_area = self._parse_nominatim_items_with_audit(raw_area or [], limit=3)
+                outside_rejected_total += rej_area
                 if parsed_area:
                     results = parsed_area
                     matched_query = area_text
@@ -2282,21 +2979,42 @@ class NominatimGeocodingProvider(GeocodingProvider):
             provider_label="OpenStreetMap",
         )
 
+        only_outside = bool(not results and outside_rejected_total > 0)
+        outside_msg = (
+            "Matching locations were found outside Lagos State. "
+            "Rydr currently supports journeys within Lagos State only."
+            if only_outside
+            else None
+        )
         outcome = GeocodingOutcome(
             results=results[:limit],
             provider=self.provider_id,
             status="ok",
             attribution=self.attribution,
-            resolution_note=note,
+            resolution_note=outside_msg if only_outside else note,
             matched_query=matched_query if matched_query and matched_query != cleaned else None,
             housenumber_requested=parsed_query.housenumber,
             housenumber_matched=hn_matched,
             spelling_corrected=spelling_corrected if results else None,
+            used_area_fallback=area_fallback,
+            outside_service_area=only_outside,
+            outside_service_area_message=outside_msg,
         )
         self._cache.set(cache_key, outcome, self.cache_ttl_seconds)
         return outcome
 
     def reverse(self, lat: float, lng: float) -> ReverseGeocodingOutcome:
+        validation = validate_service_area_point(lat, lng)
+        if not validation.is_valid:
+            return ReverseGeocodingOutcome(
+                result=None,
+                provider=self.provider_id,
+                status=validation.status,
+                attribution=self.attribution,
+                outside_service_area=(validation.status == STATUS_OUTSIDE_SERVICE_AREA),
+                outside_service_area_message=validation.message,
+            )
+
         cache_key = f"nom-rev:{lat:.4f},{lng:.4f}"
         cached = self._cache.get(cache_key)
         if cached is not None:
@@ -2316,7 +3034,9 @@ class NominatimGeocodingProvider(GeocodingProvider):
             logger.warning("Nominatim reverse failed (%s).", exc.__class__.__name__)
             return ReverseGeocodingOutcome(result=None, provider=self.provider_id, status="unavailable", attribution=self.attribution)
 
-        parsed = self._parse_nominatim_items([item] if isinstance(item, dict) else [], limit=1)
+        parsed = self._parse_nominatim_items(
+            [item] if isinstance(item, dict) else [], limit=1, enforce_sw_bounds=False
+        )
         result = parsed[0] if parsed else None
         if result:
             result.latitude = lat
@@ -2340,15 +3060,33 @@ class CompositeGeocodingProvider(GeocodingProvider):
         providers: List[GeocodingProvider],
         outage_cooldown_seconds: float = 15.0,
         hard_outage_cooldown_seconds: float = 30.0,
+        max_wall_clock_seconds: float = COMPOSITE_MAX_WALL_CLOCK_SECONDS,
     ):
         self.providers = providers
         self.outage_cooldown_seconds = float(outage_cooldown_seconds)
         self.hard_outage_cooldown_seconds = float(hard_outage_cooldown_seconds)
+        self.max_wall_clock_seconds = float(max_wall_clock_seconds)
         self._cooldown_until: Dict[int, float] = {}
         self._consecutive_failures: Dict[int, int] = {}
         primary = providers[0] if providers else DisabledGeocodingProvider()
         self.provider_id = primary.provider_id
         self.attribution = primary.attribution
+
+    @staticmethod
+    def _invoke(
+        provider_obj: GeocodingProvider,
+        method_name: str,
+        query: str,
+        *,
+        lat: Optional[float],
+        lng: Optional[float],
+        limit: int,
+        deadline: float,
+    ) -> GeocodingOutcome:
+        method = getattr(provider_obj, method_name)
+        if getattr(provider_obj, "_supports_deadline", False):
+            return method(query, lat=lat, lng=lng, limit=limit, deadline=deadline)
+        return method(query, lat=lat, lng=lng, limit=limit)
 
     def _ordered_indices(self) -> List[int]:
         if not self.providers:
@@ -2389,26 +3127,108 @@ class CompositeGeocodingProvider(GeocodingProvider):
         if not self.providers:
             return DisabledGeocodingProvider().autocomplete(query, lat=lat, lng=lng, limit=limit)
 
+        cleaned = (query or "").strip()
+        if len(cleaned) < 3:
+            return GeocodingOutcome(results=[], provider=self.provider_id, status="ok", attribution=self.attribution)
+
+        parsed_query = parse_address_query(cleaned)
+        if parsed_query.is_incomplete_subunit:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=INCOMPLETE_SUBUNIT_NOTE,
+            )
+        outside_intent = detect_out_of_lagos_intent(cleaned)
+        if outside_intent.is_outside:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=outside_intent.message,
+                outside_service_area=True,
+                outside_service_area_message=outside_intent.message,
+            )
+
+        shared_deadline = time.monotonic() + self.max_wall_clock_seconds
+        wants_specific_address = bool(parsed_query.housenumber or _STREET_SUFFIX_RE.search(cleaned))
+
         indices = self._ordered_indices()
         first_idx = indices[0]
-        first_outcome = self.providers[first_idx].autocomplete(query, lat=lat, lng=lng, limit=limit)
+        first_outcome = self._invoke(
+            self.providers[first_idx],
+            "autocomplete",
+            query,
+            lat=lat,
+            lng=lng,
+            limit=limit,
+            deadline=shared_deadline,
+        )
         self._record_outcome_health(first_idx, first_outcome)
-        if first_outcome.results:
+
+        has_specific_hit = any(
+            r.precision in ("entrance", "building", "street", "bus_stop")
+            for r in first_outcome.results
+        )
+        is_weak_landmark_fallback = bool(
+            first_outcome.used_area_fallback
+            or (
+                first_outcome.results
+                and all(
+                    r.confidence == "low" and r.precision in ("neighbourhood", "area_centroid")
+                    for r in first_outcome.results
+                )
+                and ("," in cleaned or len(_meaningful_tokens(cleaned)) >= 2)
+            )
+        )
+        if first_outcome.results and not is_weak_landmark_fallback and (not wants_specific_address or has_specific_hit):
             return first_outcome
 
-        cleaned = (query or "").strip()
-        looks_like_address = len(cleaned) >= 5 and (" " in cleaned or "," in cleaned or any(c.isdigit() for c in cleaned))
-        if first_outcome.status == "ok" and not looks_like_address:
-            return first_outcome
+        best_coarse = first_outcome if first_outcome.results else None
+        healthy_empty: Optional[GeocodingOutcome] = (
+            first_outcome if first_outcome.status == "ok" and not first_outcome.results else None
+        )
+        outside_empty: Optional[GeocodingOutcome] = (
+            first_outcome if first_outcome.outside_service_area and not first_outcome.results else None
+        )
 
-        healthy_empty: Optional[GeocodingOutcome] = None
         for idx in indices[1:]:
-            fb_outcome = self.providers[idx].autocomplete(query, lat=lat, lng=lng, limit=limit)
+            if (shared_deadline - time.monotonic()) < 0.8:
+                break
+            fb_outcome = self._invoke(
+                self.providers[idx],
+                "autocomplete",
+                query,
+                lat=lat,
+                lng=lng,
+                limit=limit,
+                deadline=shared_deadline,
+            )
             self._record_outcome_health(idx, fb_outcome)
             if fb_outcome.results:
-                return fb_outcome
-            if fb_outcome.status == "ok" and healthy_empty is None:
-                healthy_empty = fb_outcome
+                fb_has_specific = any(
+                    r.precision in ("entrance", "building", "street", "bus_stop")
+                    for r in fb_outcome.results
+                )
+                fb_beats_coarse = (
+                    best_coarse is None
+                    or fb_has_specific
+                    or (best_coarse.used_area_fallback and not fb_outcome.used_area_fallback)
+                )
+                if fb_beats_coarse:
+                    return fb_outcome
+            elif fb_outcome.status == "ok":
+                if fb_outcome.outside_service_area and outside_empty is None:
+                    outside_empty = fb_outcome
+                if healthy_empty is None:
+                    healthy_empty = fb_outcome
+
+        if best_coarse is not None:
+            return best_coarse
+        if outside_empty is not None:
+            return outside_empty
         if first_outcome.status != "ok" and healthy_empty is not None:
             return healthy_empty
         return first_outcome
@@ -2424,12 +3244,35 @@ class CompositeGeocodingProvider(GeocodingProvider):
         if not self.providers:
             return DisabledGeocodingProvider().resolve_address(query, lat=lat, lng=lng, limit=limit)
 
+        shared_deadline = time.monotonic() + self.max_wall_clock_seconds
         best_non_empty: Optional[GeocodingOutcome] = None
         first_outcome: Optional[GeocodingOutcome] = None
         healthy_empty: Optional[GeocodingOutcome] = None
+        outside_empty: Optional[GeocodingOutcome] = None
         parsed_query = parse_address_query(query)
+        if parsed_query.is_incomplete_subunit:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=INCOMPLETE_SUBUNIT_NOTE,
+            )
+        outside_intent = detect_out_of_lagos_intent(parsed_query.cleaned)
+        if outside_intent.is_outside:
+            return GeocodingOutcome(
+                results=[],
+                provider=self.provider_id,
+                status="ok",
+                attribution=self.attribution,
+                resolution_note=outside_intent.message,
+                outside_service_area=True,
+                outside_service_area_message=outside_intent.message,
+            )
 
-        for idx in self._ordered_indices():
+        for pos, idx in enumerate(self._ordered_indices()):
+            if pos > 0 and (shared_deadline - time.monotonic()) < 0.8:
+                break
             provider_obj = self.providers[idx]
             # Avoid spending 5-10s querying public Nominatim (same OSM dataset) when Photon
             # already returned a coherent street-level match for a missing OSM house number.
@@ -2441,26 +3284,59 @@ class CompositeGeocodingProvider(GeocodingProvider):
             ):
                 continue
 
-            outcome = provider_obj.resolve_address(query, lat=lat, lng=lng, limit=limit)
+            outcome = self._invoke(
+                provider_obj,
+                "resolve_address",
+                query,
+                lat=lat,
+                lng=lng,
+                limit=limit,
+                deadline=shared_deadline,
+            )
             self._record_outcome_health(idx, outcome)
             if first_outcome is None:
                 first_outcome = outcome
             if outcome.results:
-                # Return immediately if no house number was requested OR exact house number matched
-                if not parsed_query.housenumber or outcome.housenumber_matched is True:
+                is_weak_fallback = bool(
+                    outcome.used_area_fallback
+                    or (
+                        all(
+                            r.confidence == "low" and r.precision in ("neighbourhood", "area_centroid")
+                            for r in outcome.results
+                        )
+                        and ("," in query or len(_meaningful_tokens(query)) >= 2)
+                    )
+                )
+                # Return immediately if non-fallback AND (no house number was requested OR exact house number matched)
+                if not is_weak_fallback and (not parsed_query.housenumber or outcome.housenumber_matched is True):
                     return outcome
-                if best_non_empty is None:
+                if best_non_empty is None or (best_non_empty.used_area_fallback and not outcome.used_area_fallback):
                     best_non_empty = outcome
-            elif outcome.status == "ok" and healthy_empty is None:
-                healthy_empty = outcome
+            elif outcome.status == "ok":
+                if outcome.outside_service_area and outside_empty is None:
+                    outside_empty = outcome
+                if healthy_empty is None:
+                    healthy_empty = outcome
 
         if best_non_empty is not None:
             return best_non_empty
+        if outside_empty is not None:
+            return outside_empty
         if first_outcome is not None and first_outcome.status != "ok" and healthy_empty is not None:
             return healthy_empty
         return first_outcome or GeocodingOutcome(results=[], provider=self.provider_id, status="unavailable")
 
     def reverse(self, lat: float, lng: float) -> ReverseGeocodingOutcome:
+        validation = validate_service_area_point(lat, lng)
+        if not validation.is_valid:
+            return ReverseGeocodingOutcome(
+                result=None,
+                provider=self.provider_id,
+                status=validation.status,
+                attribution=self.attribution,
+                outside_service_area=(validation.status == STATUS_OUTSIDE_SERVICE_AREA),
+                outside_service_area_message=validation.message,
+            )
         first_outcome: Optional[ReverseGeocodingOutcome] = None
         for idx in self._ordered_indices():
             outcome = self.providers[idx].reverse(lat, lng)

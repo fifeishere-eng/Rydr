@@ -41,6 +41,7 @@ import {
 import { SearchResultItem } from '../../components/search/SearchResultItem';
 import { MapPinPickerModal } from '../../components/map/MapPinPickerModal';
 import {
+  GPS_ORIGIN_MAX_SNAP_METERS,
   GpsPermissionUiState,
   PlannerLocation,
   normalizeSearchResult,
@@ -82,6 +83,8 @@ export const HomeDashboardScreen = () => {
     providerMessage,
     resolutionNote,
     attribution,
+    serviceAreaStatus,
+    serviceAreaMessage,
     errorMessage: searchError,
     setQuery,
     retrySearch,
@@ -460,18 +463,27 @@ export const HomeDashboardScreen = () => {
     }
 
     if (useCurrentLocation && effectiveGpsCoords) {
+      const canUseSnappedStop =
+        originSource === 'gps' &&
+        Boolean(originObject) &&
+        (!originObject?.snapped ||
+          (typeof originObject.distance_to_bus_stop === 'number' &&
+            originObject.distance_to_bus_stop <= GPS_ORIGIN_MAX_SNAP_METERS));
       const gpsOrigin =
-        originSource === 'gps' && originObject
+        canUseSnappedStop && originObject
           ? originObject
           : {
               id: null,
-              name: 'Current location',
+              name:
+                originObject?.snapped && originObject?.name
+                  ? `Current location (near ${originObject.name})`
+                  : 'Current location',
               latitude: effectiveGpsCoords.latitude,
               longitude: effectiveGpsCoords.longitude,
               type: 'Custom',
               accuracy_meters: effectiveGpsCoords.accuracy,
               snapped: false,
-              distance_to_bus_stop: null,
+              distance_to_bus_stop: originObject?.distance_to_bus_stop ?? null,
               bus_stop_id: null,
               confidence_score: 90,
               resolved_address: 'Your current GPS location',
@@ -532,7 +544,7 @@ export const HomeDashboardScreen = () => {
     setResolvingPlannerDest(true);
     try {
       const outcome = await resolveAddressNow(raw, effectiveGpsCoords);
-      if (outcome.resolved) {
+      if (outcome.resolved && outcome.serviceAreaStatus !== 'outside_service_area') {
         const seed =
           outcome.resolutionNote && !outcome.resolved.precision_note
             ? { ...outcome.resolved, precision_note: outcome.resolutionNote }
@@ -541,8 +553,11 @@ export const HomeDashboardScreen = () => {
         return;
       }
       setPlannerHint(
-        outcome.resolutionNote ||
-          `No match found for that ${field === 'origin' ? 'starting address' : 'destination'}. Try adding street or estate name, or pick on the map.`
+        outcome.serviceAreaMessage ||
+          outcome.resolutionNote ||
+          (outcome.serviceAreaStatus === 'outside_service_area'
+            ? 'Rydr currently supports journeys within Lagos State only. Enter a location in Lagos.'
+            : `No match found for that ${field === 'origin' ? 'starting address' : 'destination'} in Lagos. Try adding street or estate name, or pick on the map.`)
       );
       setActiveField(field);
     } finally {
@@ -1074,19 +1089,25 @@ export const HomeDashboardScreen = () => {
                     <Text style={[styles.autocompleteEmptyTitle, { color: theme.colors.text }]}>
                       {searchOffline
                         ? 'No internet connection'
-                        : providerStatus === 'rate_limited'
-                          ? 'Search temporarily rate limited'
-                          : providerStatus === 'unavailable' || providerStatus === 'disabled'
-                            ? 'Address search unavailable'
-                            : 'No exact address found'}
+                        : serviceAreaStatus === 'outside_service_area'
+                          ? 'Outside Lagos service area'
+                          : providerStatus === 'rate_limited'
+                            ? 'Search temporarily rate limited'
+                            : providerStatus === 'unavailable' || providerStatus === 'disabled'
+                              ? 'Address search unavailable'
+                              : 'No exact address found'}
                     </Text>
                     <Text
                       style={[styles.autocompleteMuted, { color: theme.colors.textSecondary }]}
                     >
-                      {providerStatus === 'rate_limited'
-                        ? 'Too many address lookups in a short window. Wait a moment and retry, or drop a pin directly on the map.'
-                        : resolutionNote ||
-                          'Try searching the street, estate, or neighbourhood — or drop a pin directly on the map.'}
+                      {serviceAreaStatus === 'outside_service_area'
+                        ? serviceAreaMessage ||
+                          resolutionNote ||
+                          'Rydr currently supports journeys within Lagos State only. Search a Lagos address or choose a point inside Lagos on the map.'
+                        : providerStatus === 'rate_limited'
+                          ? 'Too many address lookups in a short window. Wait a moment and retry, or drop a pin directly on the map.'
+                          : resolutionNote ||
+                            'Try searching the street, estate, or neighbourhood — or drop a pin directly on the map.'}
                     </Text>
                     <TouchableOpacity
                       style={[

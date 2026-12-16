@@ -3,6 +3,11 @@ export interface RoutingPreferences {
   prefer_cheapest: boolean;
   prefer_fastest: boolean;
   max_transfers: number | null;
+  max_direct_walk_meters?: number | null;
+  max_access_walk_meters?: number | null;
+  max_transfer_walk_meters?: number | null;
+  max_egress_walk_meters?: number | null;
+  max_total_walk_meters?: number | null;
 }
 
 export interface LegStop {
@@ -12,8 +17,20 @@ export interface LegStop {
   lng: number;
 }
 
+export interface InterchangeHubInfo {
+  stop_id?: string | null;
+  stop_name?: string | null;
+  is_interchange?: boolean;
+  hub_role?: string | null;
+  connecting_modes?: string[];
+  connecting_route_count?: number;
+  bay_layout?: string | null;
+  safety_landmark?: string | null;
+  transfer_tip?: string | null;
+}
+
 export interface JourneyLeg {
-  mode: string; // 'walk', 'danfo', 'brt', 'keke', 'bus', 'ferry'
+  mode: string; // 'walk', 'danfo', 'brt', 'keke', 'bus', 'ferry', 'shuttle'
   start_name: string;
   end_name: string;
   start_lat: number;
@@ -37,6 +54,8 @@ export interface JourneyLeg {
   duration_type?: string;
   instruction?: string | null;
   verification_status?: string;
+  interchange_hub?: InterchangeHubInfo | null;
+  transfer_tip?: string | null;
 }
 
 export interface Metric {
@@ -76,6 +95,7 @@ export interface JourneyObject {
   confidence_score: number;
   explanation: string;
   provenance?: Record<string, any>;
+  verification_status?: string;
   generated_at: string;
   expires_at: string;
   graph_snapshot_version: string;
@@ -87,7 +107,12 @@ export type RouteFailureReason =
   | 'no_scheduled_service'
   | 'no_nearby_transit_stop'
   | 'no_connecting_route'
+  | 'graph_unavailable'
+  | 'transit_data_unverified'
+  | 'outside_service_area'
   | 'backend_error'
+  | 'timeout_error'
+  | 'service_unreachable'
   | 'network_error'
   | 'canceled';
 

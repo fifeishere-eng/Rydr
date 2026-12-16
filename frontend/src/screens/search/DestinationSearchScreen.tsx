@@ -57,6 +57,8 @@ export const DestinationSearchScreen = () => {
     providerMessage,
     resolutionNote,
     attribution,
+    serviceAreaStatus,
+    serviceAreaMessage,
     errorMessage,
     fetchHistory,
     fetchPopularDestinations,
@@ -70,6 +72,7 @@ export const DestinationSearchScreen = () => {
   const [pinSeedLocation, setPinSeedLocation] = useState<SearchResult | null>(null);
   const [pendingSource, setPendingSource] = useState<string>('Search_Result');
   const [isResolvingSubmit, setIsResolvingSubmit] = useState(false);
+  const [submitErrorMessage, setSubmitErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
     Analytics.logEvent('Search_Screen_Viewed', { mode: searchMode });
@@ -85,6 +88,13 @@ export const DestinationSearchScreen = () => {
 
   const finalizeSelectedLocation = async (rawResult: SearchResult, source: string) => {
     const result = normalizeSearchResult(rawResult);
+    if (result.service_area_status === 'outside_service_area') {
+      setSubmitErrorMessage(
+        result.precision_note ||
+          'This location is outside Lagos State. Rydr currently supports journeys within Lagos State only.'
+      );
+      return;
+    }
     const plannerLoc = searchResultToPlannerLocation(
       result,
       source === 'Map_Pin' ? 'map_pin' : 'search'
@@ -189,6 +199,7 @@ export const DestinationSearchScreen = () => {
     const trimmed = query.trim();
     if (trimmed.length < 3) return;
     Keyboard.dismiss();
+    setSubmitErrorMessage(null);
     if (suggestions.length > 0) {
       const top = suggestions[0];
       const seed =
@@ -199,12 +210,20 @@ export const DestinationSearchScreen = () => {
     setIsResolvingSubmit(true);
     try {
       const outcome = await resolveAddressNow(trimmed, biasCoords);
-      if (outcome.resolved) {
+      if (outcome.resolved && outcome.serviceAreaStatus !== 'outside_service_area') {
         const seed =
           outcome.resolutionNote && !outcome.resolved.precision_note
             ? { ...outcome.resolved, precision_note: outcome.resolutionNote }
             : outcome.resolved;
         handleOpenPinPreview(seed, 'Search_Result');
+      } else {
+        setSubmitErrorMessage(
+          outcome.serviceAreaMessage ||
+            outcome.resolutionNote ||
+            (outcome.serviceAreaStatus === 'outside_service_area'
+              ? 'This location is outside Lagos State. Rydr currently supports journeys within Lagos State only.'
+              : 'No matching address was found in Lagos. Try adding the street and area, or select on the map.')
+        );
       }
     } finally {
       setIsResolvingSubmit(false);
@@ -254,7 +273,10 @@ export const DestinationSearchScreen = () => {
               }
               placeholderTextColor={theme.colors.textMuted}
               value={query}
-              onChangeText={(text) => setQuery(text, biasCoords)}
+              onChangeText={(text) => {
+                setSubmitErrorMessage(null);
+                setQuery(text, biasCoords);
+              }}
               onSubmitEditing={handleSubmitQuery}
               returnKeyType="search"
               autoCorrect={false}
@@ -272,7 +294,10 @@ export const DestinationSearchScreen = () => {
             {query.length > 0 && (
               <TouchableOpacity
                 style={styles.clearButton}
-                onPress={clearSearch}
+                onPress={() => {
+                  setSubmitErrorMessage(null);
+                  clearSearch();
+                }}
                 accessibilityRole="button"
                 accessibilityLabel="Clear search query"
               >
@@ -323,7 +348,7 @@ export const DestinationSearchScreen = () => {
           </View>
         )}
 
-        {errorMessage && (
+        {(errorMessage || submitErrorMessage) && (
           <View
             style={[
               styles.errorBanner,
@@ -331,10 +356,13 @@ export const DestinationSearchScreen = () => {
             ]}
           >
             <Text style={[styles.noticeText, { color: theme.colors.error, flex: 1 }]}>
-              {errorMessage}
+              {submitErrorMessage || errorMessage}
             </Text>
             <TouchableOpacity
-              onPress={() => retrySearch(biasCoords)}
+              onPress={() => {
+                setSubmitErrorMessage(null);
+                retrySearch(biasCoords);
+              }}
               style={[styles.retryChip, { borderColor: theme.colors.error }]}
               accessibilityRole="button"
               accessibilityLabel="Retry search"
@@ -417,19 +445,25 @@ export const DestinationSearchScreen = () => {
               <Text style={[styles.emptyTitle, { color: theme.colors.text }]}>
                 {isOffline
                   ? 'No internet connection'
-                  : providerStatus === 'rate_limited'
-                    ? 'Search temporarily rate limited'
-                    : providerStatus === 'unavailable' || providerStatus === 'disabled'
-                      ? 'Address search unavailable'
-                      : 'No exact match found'}
+                  : serviceAreaStatus === 'outside_service_area'
+                    ? 'Outside Lagos service area'
+                    : providerStatus === 'rate_limited'
+                      ? 'Search temporarily rate limited'
+                      : providerStatus === 'unavailable' || providerStatus === 'disabled'
+                        ? 'Address search unavailable'
+                        : 'No exact match found'}
               </Text>
               <Text style={[styles.emptyMsg, { color: theme.colors.textSecondary }]}>
                 {isOffline
                   ? 'Check your connection to search addresses, or drop a pin on the map.'
-                  : providerStatus === 'rate_limited'
-                    ? 'Too many lookups happened in a short window. Wait a moment and try again, or pin the destination on the map.'
-                    : resolutionNote ||
-                      'Not every house number in Lagos is individually mapped. Try searching the street name, estate, neighbourhood, or nearby landmark — or pin it directly on the map.'}
+                  : serviceAreaStatus === 'outside_service_area'
+                    ? serviceAreaMessage ||
+                      resolutionNote ||
+                      'Rydr currently supports journeys within Lagos State only. Enter a location in Lagos or pick a point inside Lagos on the map.'
+                    : providerStatus === 'rate_limited'
+                      ? 'Too many lookups happened in a short window. Wait a moment and try again, or pin the destination on the map.'
+                      : resolutionNote ||
+                        'Not every house number in Lagos is individually mapped. Try searching the street name, estate, neighbourhood, or nearby landmark — or pin it directly on the map.'}
               </Text>
               <View style={styles.recoveryActions}>
                 <TouchableOpacity

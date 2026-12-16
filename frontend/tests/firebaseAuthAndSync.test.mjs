@@ -1196,3 +1196,218 @@ test('10. Phase 1: restoreSession includes firebase_uid on background /auth/sync
   assert.equal(syncPayloads[0].body.firebase_uid, 'fb-uid-restored-1');
 });
 
+test('11. Web Firebase Auth passes browserPopupRedirectResolver (prevents auth/argument-error), initializes once, validates inputs, and separates init errors', async () => {
+  const validSnapshot = {
+    configured: true,
+    missingRequiredKeys: [],
+    missingOptionalKeys: [],
+    validationErrors: [],
+    config: {
+      apiKey: 'AIzaTestKey1234567890123456789012345678',
+      authDomain: 'rydr-2f9b9.firebaseapp.com',
+      projectId: 'rydr-2f9b9',
+      storageBucket: 'rydr-2f9b9.firebasestorage.app',
+      messagingSenderId: '1234567890',
+      appId: '1:1234567890:web:abcdef123456',
+    },
+    googleOAuth: {
+      webClientId: '',
+      iosClientId: '',
+      androidClientId: '',
+      redirectUri: '',
+    },
+  };
+
+  let initAppCalls = 0;
+  let initAuthCalls = [];
+  let popupCalls = [];
+  let redirectResultCalls = [];
+  let emailSignInCalls = [];
+
+  const fakeResolver = { _tag: 'browserPopupRedirectResolver' };
+  const fakeAuthObj = {
+    currentUser: null,
+    authStateReady: async () => {},
+  };
+
+  const fakeFirebaseAppMod = {
+    getApps: () => (initAppCalls > 0 ? [{ name: '[DEFAULT]' }] : []),
+    getApp: () => ({ name: '[DEFAULT]' }),
+    initializeApp: () => {
+      initAppCalls += 1;
+      return { name: '[DEFAULT]' };
+    },
+  };
+
+  class FakeGoogleAuthProvider {
+    constructor() {
+      this.scopes = [];
+    }
+    addScope(scope) {
+      this.scopes.push(scope);
+    }
+    static credential(idToken, accessToken) {
+      return { idToken, accessToken };
+    }
+  }
+
+  const fakeFirebaseAuthMod = {
+    indexedDBLocalPersistence: { type: 'INDEXEDDB' },
+    browserLocalPersistence: { type: 'LOCAL' },
+    browserSessionPersistence: { type: 'SESSION' },
+    browserPopupRedirectResolver: fakeResolver,
+    GoogleAuthProvider: FakeGoogleAuthProvider,
+    initializeAuth: (_app, deps) => {
+      initAuthCalls.push(deps);
+      return fakeAuthObj;
+    },
+    getAuth: () => fakeAuthObj,
+    getRedirectResult: async (_auth, resolver) => {
+      redirectResultCalls.push(resolver);
+      if (!resolver) {
+        const err = new Error('Firebase: Error (auth/argument-error).');
+        err.code = 'auth/argument-error';
+        throw err;
+      }
+      return null;
+    },
+    signInWithPopup: async (_auth, _provider, resolver) => {
+      popupCalls.push(resolver);
+      if (!resolver) {
+        const err = new Error('Firebase: Error (auth/argument-error).');
+        err.code = 'auth/argument-error';
+        throw err;
+      }
+      return {
+        user: {
+          uid: 'google-web-uid-1',
+          email: 'ada@gmail.com',
+          displayName: 'Ada Google',
+          providerData: [{ providerId: 'google.com' }],
+          getIdToken: async () => 'eyJ.google_web.sig',
+        },
+      };
+    },
+    signInWithEmailAndPassword: async (_auth, email, password) => {
+      emailSignInCalls.push({ email, password });
+      return {
+        user: {
+          uid: 'email-uid-1',
+          email,
+          displayName: 'Ada',
+          providerData: [{ providerId: 'password' }],
+          getIdToken: async () => 'eyJ.email_web.sig',
+        },
+      };
+    },
+  };
+
+  const svcMod = loadTsModule('src/services/firebase/firebaseAuthService.ts', {
+    'react-native': { Platform: { OS: 'web' }, Linking: {} },
+    '@firebase/app': fakeFirebaseAppMod,
+    '@firebase/auth': fakeFirebaseAuthMod,
+    '../../utils/storage': {
+      SafeStorage: {
+        getItemAsync: async () => null,
+        setItemAsync: async () => {},
+        deleteItemAsync: async () => {},
+      },
+    },
+  });
+
+  svcMod.configureFirebaseAuthServiceForTesting({
+    isWeb: true,
+    getEnvironmentSnapshot: () => validSnapshot,
+  });
+
+  // 1. Initializes once with browserPopupRedirectResolver + full web persistence hierarchy
+  const auth1 = svcMod.ensureFirebaseAuthInitialized();
+  const auth2 = svcMod.ensureFirebaseAuthInitialized();
+  assert.equal(auth1, fakeAuthObj);
+  assert.equal(auth2, fakeAuthObj);
+  assert.equal(initAppCalls, 1);
+  assert.equal(initAuthCalls.length, 1);
+  assert.equal(initAuthCalls[0].popupRedirectResolver, fakeResolver);
+  assert.equal(initAuthCalls[0].persistence.length, 3);
+  assert.equal(svcMod.firebaseAuthService.getInitializationError(), null);
+
+  // 2. Startup waitForInitialAuthState passes resolver to getRedirectResult (no auth/argument-error)
+  const initialSession = await svcMod.firebaseAuthService.waitForInitialAuthState();
+  assert.equal(initialSession, null);
+  assert.equal(redirectResultCalls.length, 1);
+  assert.equal(redirectResultCalls[0], fakeResolver);
+
+  // 3. Web Google sign-in passes resolver to signInWithPopup and succeeds without auth/argument-error
+  const googleRes = await svcMod.firebaseAuthService.signInWithGoogle();
+  assert.equal(popupCalls.length, 1);
+  assert.equal(popupCalls[0], fakeResolver);
+  assert.equal(googleRes.uid, 'google-web-uid-1');
+  assert.equal(svcMod.firebaseAuthService.getGoogleSignInStatus().supported, true);
+
+  // 4. Email sign-in validates malformed/non-string arguments before calling Firebase
+  await assert.rejects(
+    () => svcMod.firebaseAuthService.signInWithEmail('   ', 'secret123'),
+    /valid email address/i
+  );
+  await assert.rejects(
+    () => svcMod.firebaseAuthService.signInWithEmail('ada@rydr.ng', ''),
+    /enter your password/i
+  );
+  assert.equal(emailSignInCalls.length, 0);
+
+  const emailRes = await svcMod.firebaseAuthService.signInWithEmail('  ada@rydr.ng  ', 'Secret123!');
+  assert.equal(emailSignInCalls.length, 1);
+  assert.equal(emailSignInCalls[0].email, 'ada@rydr.ng');
+  assert.equal(emailRes.uid, 'email-uid-1');
+
+  // 5. Friendly error mapper never leaks raw Firebase: Error (auth/argument-error).
+  const argErr = Object.assign(new Error('Firebase: Error (auth/argument-error).'), {
+    code: 'auth/argument-error',
+  });
+  const friendlyArg = svcMod.getFriendlyFirebaseAuthError(argErr, 'signInWithGoogle');
+  assert.equal(friendlyArg.includes('auth/argument-error'), false);
+  assert.match(friendlyArg, /popup\/redirect configuration/i);
+
+  const domainErr = Object.assign(new Error('Firebase: Error (auth/unauthorized-domain).'), {
+    code: 'auth/unauthorized-domain',
+  });
+  assert.match(svcMod.getFriendlyFirebaseAuthError(domainErr), /Authorized domains/i);
+
+  // 6. Malformed Firebase env config fails validation cleanly before SDK initialization
+  const configMod = loadTsModule('src/services/firebase/config.ts');
+  const malformed = configMod.readFirebaseEnvironment({
+    EXPO_PUBLIC_FIREBASE_API_KEY: 'AIzaBad Key With Space',
+    EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN: 'https://rydr-2f9b9.firebaseapp.com/',
+    EXPO_PUBLIC_FIREBASE_PROJECT_ID: 'rydr-2f9b9',
+    EXPO_PUBLIC_FIREBASE_APP_ID: 'not-a-valid-app-id',
+  });
+  assert.equal(malformed.configured, false);
+  assert.equal(malformed.validationErrors.length, 3);
+
+  // 7. Native Google status accurately reports missing native OAuth client IDs without fabricating them
+  const nativeSvcMod = loadTsModule('src/services/firebase/firebaseAuthService.ts', {
+    'react-native': { Platform: { OS: 'ios' }, Linking: {} },
+    '@firebase/app': fakeFirebaseAppMod,
+    '@firebase/auth': {
+      ...fakeFirebaseAuthMod,
+      getReactNativePersistence: (storage) => ({ storage }),
+    },
+    '../../utils/storage': {
+      SafeStorage: {
+        getItemAsync: async () => null,
+        setItemAsync: async () => {},
+        deleteItemAsync: async () => {},
+      },
+    },
+  });
+  nativeSvcMod.configureFirebaseAuthServiceForTesting({
+    isWeb: false,
+    getEnvironmentSnapshot: () => validSnapshot,
+  });
+  const nativeGoogleStatus = nativeSvcMod.firebaseAuthService.getGoogleSignInStatus();
+  assert.equal(nativeGoogleStatus.platform, 'native');
+  assert.equal(nativeGoogleStatus.supported, false);
+  assert.deepEqual([...nativeGoogleStatus.missingNativeKeys], ['EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID']);
+});
+
+

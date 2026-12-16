@@ -6,6 +6,7 @@ class ETAEstimator:
     SPEEDS = {
         "walk": 5.0,
         "bus": 15.0,
+        "shuttle": 20.0,
         "danfo": 15.0,
         "brt": 25.0,
         "keke": 12.0,
@@ -29,6 +30,7 @@ class FareEstimator:
     """
     RATES = {
         "bus": 20.0,
+        "shuttle": 40.0,
         "danfo": 22.0,
         "brt": 30.0,
         "keke": 50.0,

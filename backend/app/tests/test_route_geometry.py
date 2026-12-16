@@ -28,7 +28,7 @@ from app.services.routing.geometry import (
     resolve_leg_geometry_source,
     stitch_coordinate_sequences,
 )
-from app.services.routing.graph_provider import get_graph_provider
+from app.services.routing.graph_provider import get_graph_provider, load_graphml_multidigraph
 from app.services.routing.scoring import RouteScoringEngine
 from app.schemas.journey import RoutingPreferences
 
@@ -104,10 +104,10 @@ def test_graphml_persists_geometry_and_stitches_all_five_ikeja_to_vi_journeys(db
         return encode_polyline([[origin_lat, origin_lng], [mid_lat_1, mid_lng_1], [mid_lat_2, mid_lng_2], [dest_lat, dest_lng]])
 
     enricher = RoadGeometryEnricher(db_session, api_key="test-ors-key", fetcher=fake_fetcher, delay_seconds=0.0)
-    enrich_report = enricher.enrich_active_edges()
+    enrich_report = enricher.enrich_active_edges(max_requests=500)
     assert enrich_report["success"] is True
     assert enrich_report["skipped_verified"] == 1
-    assert enrich_report["edges_enriched"] >= 70
+    assert enrich_report["edges_enriched"] >= 140
     assert enrich_report["edges_failed"] == 1  # Mile 2 -> Costain intentionally returned None
     assert enrich_report["attribution"] == OSM_ATTRIBUTION_TEXT
 
@@ -118,15 +118,15 @@ def test_graphml_persists_geometry_and_stitches_all_five_ikeja_to_vi_journeys(db
 
     # Build snapshot -> serialize GraphML -> reload from disk -> verify attributes survive
     snapshot = TransitGraphBuilder(db_session).build_and_snapshot("rydr_curated_lagos_v1")
-    assert snapshot.graph_statistics["nodes"] == 24
-    assert snapshot.graph_statistics["edges"] == 66
-    assert snapshot.graph_statistics["edges_with_road_geometry"] >= 64
+    assert snapshot.graph_statistics["nodes"] == 54
+    assert snapshot.graph_statistics["edges"] == 166
+    assert snapshot.graph_statistics["edges_with_road_geometry"] >= 164
 
-    G_reloaded = nx.read_graphml(snapshot.serialized_artifact_path)
-    assert G_reloaded["lag-ikeja"]["lag-oshodi"]["geometry_source"] == GEOMETRY_SOURCE_VERIFIED_TRANSIT
-    assert G_reloaded["lag-oshodi"]["lag-obalende"]["geometry_source"] == GEOMETRY_SOURCE_OSM_ROAD_APPROX
-    assert G_reloaded["lag-mile2"]["lag-costain"]["geometry_source"] == GEOMETRY_SOURCE_CORRIDOR_DIRECT
-    assert G_reloaded["lag-mile2"]["lag-costain"]["geometry_polyline"] == ""
+    G_reloaded = load_graphml_multidigraph(snapshot.serialized_artifact_path)
+    assert next(iter(G_reloaded["lag-ikeja"]["lag-oshodi"].values()))["geometry_source"] == GEOMETRY_SOURCE_VERIFIED_TRANSIT
+    assert next(iter(G_reloaded["lag-oshodi"]["lag-obalende"].values()))["geometry_source"] == GEOMETRY_SOURCE_OSM_ROAD_APPROX
+    assert next(iter(G_reloaded["lag-mile2"]["lag-costain"].values()))["geometry_source"] == GEOMETRY_SOURCE_CORRIDOR_DIRECT
+    assert next(iter(G_reloaded["lag-mile2"]["lag-costain"].values()))["geometry_polyline"] == ""
 
     # Run actual Ikeja -> Victoria Island routing across all 5 journeys (10:00 AM daytime service)
     dep = datetime(2026, 12, 7, 10, 0, 0)
@@ -157,8 +157,25 @@ def test_graphml_persists_geometry_and_stitches_all_five_ikeja_to_vi_journeys(db
     assert len(j3_brt_leg.coordinates) >= 7
     assert decode_polyline(j3_brt_leg.polyline) == j3_brt_leg.coordinates
 
-    # Journey 4 leg spanning Oshodi -> Mile 2 (enriched) + Mile 2 -> Costain (unenriched) is honestly tagged `mixed`
-    j4_mixed = next(leg for j in journeys for leg in j.legs if leg.route_id == "danfo-mile2-oshodi-cms")
+    # Multi-edge leg spanning Oshodi -> Mile 2 (enriched) + Mile 2 -> Costain (unenriched)
+    # is honestly tagged `mixed` (verified directly on Oshodi -> Costain now that MultiDiGraph
+    # preserves closer Ikorodu/Yaba corridors for Ikeja -> VI instead of detouring via Mile 2).
+    mixed_gen = RouteGenerationEngine(G_reloaded)
+    mixed_cands = mixed_gen.generate_candidates(
+        6.5568, 3.3488, "lag-oshodi", "lag-costain", departure_time=dep, k=3
+    )
+    mixed_scored = RouteScoringEngine(mixed_gen.working_graph).score_and_rank_paths(
+        mixed_cands, RoutingPreferences()
+    )
+    mixed_journeys = JourneyBuilder(
+        mixed_gen.working_graph, snapshot_version=snapshot.id
+    ).build_journeys(mixed_scored, departure_time=dep)
+    j4_mixed = next(
+        leg
+        for j in mixed_journeys
+        for leg in j.legs
+        if leg.route_id == "danfo-mile2-oshodi-cms"
+    )
     assert j4_mixed.geometry_source == GEOMETRY_SOURCE_MIXED
     assert j4_mixed.polyline is not None
 
@@ -170,7 +187,7 @@ def test_unenriched_edges_preserve_corridor_direct_fallback(db_session, tmp_path
 
     snapshot = TransitGraphBuilder(db_session).build_and_snapshot("rydr_curated_lagos_v1")
     assert snapshot.graph_statistics["edges_with_road_geometry"] == 0
-    G = nx.read_graphml(snapshot.serialized_artifact_path)
+    G = load_graphml_multidigraph(snapshot.serialized_artifact_path)
 
     dep = datetime(2026, 12, 7, 10, 0, 0)
     gen = RouteGenerationEngine(G)

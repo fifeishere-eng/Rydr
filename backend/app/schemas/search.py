@@ -38,6 +38,7 @@ class SearchResult(BaseModel):
     address_components: Optional[AddressComponents] = None
     is_transit_stop: bool = False
     bus_stop_id: Optional[str] = None
+    service_area_status: str = "valid"  # valid | outside_service_area | invalid_coordinates
 
 
 class SearchHistoryRequest(BaseModel):
@@ -71,6 +72,9 @@ class SearchResponse(BaseModel):
     housenumber_matched: Optional[bool] = None
     spelling_corrected: Optional[bool] = None
     attribution: Optional[str] = None
+    service_area_status: str = "valid"  # valid | outside_service_area | unresolved | invalid_coordinates
+    service_area_message: Optional[str] = None
+    service_area_id: str = "lagos_state_adm1"
 
 
 class NearbyTransitStopOption(BaseModel):
@@ -98,6 +102,9 @@ class ResolveAddressResponse(BaseModel):
     housenumber_matched: Optional[bool] = None
     spelling_corrected: Optional[bool] = None
     attribution: Optional[str] = None
+    service_area_status: str = "valid"  # valid | outside_service_area | unresolved | invalid_coordinates
+    service_area_message: Optional[str] = None
+    service_area_id: str = "lagos_state_adm1"
 
 
 class ReverseGeocodeResponse(BaseModel):
@@ -105,3 +112,7 @@ class ReverseGeocodeResponse(BaseModel):
     provider: str = "photon_osm"
     provider_status: str = "ok"
     attribution: Optional[str] = None
+    in_service_area: bool = True
+    service_area_status: str = "valid"  # valid | outside_service_area | invalid_coordinates
+    service_area_message: Optional[str] = None
+    service_area_id: str = "lagos_state_adm1"

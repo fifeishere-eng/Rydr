@@ -1,110 +1,142 @@
 import networkx as nx
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Union
 from app.schemas.journey import RoutingPreferences
-from app.services.routing.estimators import ETAEstimator, FareEstimator
+from app.services.routing.graph_provider import ensure_multidigraph
+from app.services.routing.path_metrics import (
+    CandidatePath,
+    EvaluatedPath,
+    WalkingPolicy,
+    evaluate_path_metrics,
+)
 
 
 class RouteScoringEngine:
-    def __init__(self, graph: nx.DiGraph):
-        self.graph = graph
+    def __init__(self, graph: Union[nx.DiGraph, nx.MultiDiGraph]):
+        self.graph: nx.MultiDiGraph = ensure_multidigraph(graph)
 
     def score_and_rank_paths(
-        self, candidate_paths: List[List[str]], prefs: RoutingPreferences
-    ) -> List[Tuple[List[str], float, Dict[str, Any]]]:
+        self, candidate_paths: List[CandidatePath], prefs: RoutingPreferences
+    ) -> List[Tuple[CandidatePath, float, Dict[str, Any]]]:
         """
-        Scores candidate paths based on user preferences.
+        Scores candidate paths using unified path metrics, progressive per-category
+        walking penalties, reliability/simplicity weighting, and walk-only suppression
+        so a long free walk never beats a sensible public transport journey.
         Returns sorted tuples: (path, score, metadata). Lower score is better.
         """
-        scored_paths = []
+        policy = WalkingPolicy.from_settings(prefs)
+
+        evaluated_items: List[Tuple[CandidatePath, EvaluatedPath]] = []
+        for path in candidate_paths:
+            ev = evaluate_path_metrics(self.graph, path)
+            if not ev.legs:
+                continue
+            if prefs.max_transfers is not None and ev.transfers > prefs.max_transfers:
+                continue
+            # Independently enforce all five walking constraints even when called without generation:
+            # direct, access, per-transfer-leg, egress, and cumulative total walk.
+            if ev.total_walking_meters > policy.max_total_walk_meters + 1e-6:
+                continue
+            if ev.is_walk_only and ev.total_walking_meters > policy.max_direct_walk_meters + 1e-6:
+                continue
+            if ev.access_walk_meters > policy.max_access_walk_meters + 1e-6:
+                continue
+            if ev.max_single_transfer_walk_meters > policy.max_transfer_walk_meters + 1e-6:
+                continue
+            if ev.egress_walk_meters > policy.max_egress_walk_meters + 1e-6:
+                continue
+            evaluated_items.append((path, ev))
+
+        if not evaluated_items:
+            return []
+
+        has_transit_option = any(not ev.is_walk_only for _, ev in evaluated_items)
 
         w_time = 1.0
         w_transfer = 6.0
-        w_walk = 2.0
         w_cost = 0.04
+        w_leg = 1.5
+        w_conf = 8.0
 
         if prefs.prefer_fastest:
             w_time = 2.0
         if prefs.prefer_cheapest:
-            w_cost = 0.2
-            w_time = 0.6
-        if prefs.minimize_walking:
-            w_walk = 5.0
+            w_cost = 0.20
+            w_time = 0.60
+            w_transfer = 4.0
+            w_leg = 1.0
 
-        for path in candidate_paths:
-            metadata = self._extract_path_metadata(path)
-            if prefs.max_transfers is not None and metadata["transfers"] > prefs.max_transfers:
-                continue
+        scored_paths: List[Tuple[CandidatePath, float, Dict[str, Any]]] = []
+        for path, ev in evaluated_items:
+            walk_penalty = sum(
+                policy.progressive_walk_score(
+                    leg.distance_meters,
+                    "direct" if ev.is_walk_only else (leg.walk_kind or "transfer"),
+                    minimize_walking=bool(prefs.minimize_walking),
+                )
+                for leg in ev.legs
+                if leg.mode == "walk"
+            )
+
+            # Never let a walk longer than the comfortable direct-walk threshold beat a
+            # sensible public transport option (even when prefer_cheapest=True).
+            walk_only_suppression = 0.0
+            if (
+                ev.is_walk_only
+                and has_transit_option
+                and ev.total_walking_meters > policy.direct_walk_prefer_transit_meters
+            ):
+                excess_m = ev.total_walking_meters - policy.direct_walk_prefer_transit_meters
+                walk_only_suppression = 25.0 + (excess_m / 100.0) * 5.0
+
+            confidence_penalty = max(0.0, 1.0 - ev.confidence_score) * w_conf
+            simplicity_penalty = max(0, ev.leg_count - 1) * w_leg
 
             score = (
-                metadata["duration_minutes"] * w_time
-                + metadata["transfers"] * w_transfer
-                + (metadata["walk_distance_meters"] / 100.0) * w_walk
-                + metadata["total_fare"] * w_cost
+                ev.total_duration_minutes * w_time
+                + ev.transfers * w_transfer
+                + walk_penalty
+                + walk_only_suppression
+                + ev.total_fare * w_cost
+                + confidence_penalty
+                + simplicity_penalty
             )
-            scored_paths.append((path, score, metadata))
 
-        scored_paths.sort(key=lambda x: x[1])
+            metadata: Dict[str, Any] = {
+                "duration_minutes": ev.total_duration_minutes,
+                "walk_distance_meters": ev.total_walking_meters,
+                "access_walk_meters": ev.access_walk_meters,
+                "transfer_walk_meters": ev.transfer_walk_meters,
+                "max_single_transfer_walk_meters": ev.max_single_transfer_walk_meters,
+                "egress_walk_meters": ev.egress_walk_meters,
+                "direct_walk_meters": ev.direct_walk_meters,
+                "total_fare": ev.total_fare,
+                "transfers": ev.transfers,
+                "confidence_score": ev.confidence_score,
+                "fare_type": ev.fare_type,
+                "verification_status": ev.verification_status,
+                "is_walk_only": ev.is_walk_only,
+                "leg_count": ev.leg_count,
+            }
+            scored_paths.append((path, round(score, 4), metadata))
+
+        scored_paths.sort(key=lambda x: (x[1], x[2]["duration_minutes"], x[2]["total_fare"]))
         return scored_paths
 
-    def _extract_path_metadata(self, path: List[str]) -> Dict[str, Any]:
-        duration = 0.0
-        walk_dist = 0.0
-        fare = 0.0
-        transfers = 0
-        confidences: List[float] = []
-        fare_types = set()
-
-        prev_route_id = None
-
-        for i in range(len(path) - 1):
-            u, v = path[i], path[i + 1]
-            edge_data = self.graph.get_edge_data(u, v)
-            if not edge_data:
-                continue
-
-            mode = (edge_data.get("mode") or "bus").lower()
-            dist = float(edge_data.get("distance_meters", 0.0))
-            dur = float(edge_data.get("duration_minutes", ETAEstimator.estimate_minutes(mode, dist)))
-            route_id = edge_data.get("route_id") or None
-
-            duration += dur
-            if mode == "walk":
-                walk_dist += dist
-
-            raw_fare = edge_data.get("fare_estimate")
-            if raw_fare is None or (isinstance(raw_fare, (int, float)) and raw_fare < 0):
-                edge_fare = FareEstimator.estimate_fare(mode, dist)
-                if mode != "walk":
-                    fare_types.add("model_estimate")
-            else:
-                edge_fare = float(raw_fare)
-                if mode != "walk":
-                    fare_types.add(edge_data.get("fare_type") or "model_estimate")
-            fare += edge_fare
-
-            conf = float(edge_data.get("confidence_score", 0.8))
-            confidences.append(conf)
-
-            if mode != "walk" and prev_route_id and route_id and route_id != prev_route_id:
-                transfers += 1
-                duration += 5.0
-
-            if mode != "walk" and route_id:
-                prev_route_id = route_id
-
-        avg_conf = round(sum(confidences) / len(confidences), 2) if confidences else 0.75
-        if not fare_types:
-            agg_fare_type = "verified"
-        elif len(fare_types) == 1:
-            agg_fare_type = next(iter(fare_types))
-        else:
-            agg_fare_type = "mixed"
-
+    def _extract_path_metadata(self, path: CandidatePath) -> Dict[str, Any]:
+        ev = evaluate_path_metrics(self.graph, path)
         return {
-            "duration_minutes": max(1, int(round(duration))),
-            "walk_distance_meters": int(round(walk_dist)),
-            "total_fare": round(fare, 2),
-            "transfers": transfers,
-            "confidence_score": avg_conf,
-            "fare_type": agg_fare_type,
+            "duration_minutes": ev.total_duration_minutes,
+            "walk_distance_meters": ev.total_walking_meters,
+            "access_walk_meters": ev.access_walk_meters,
+            "transfer_walk_meters": ev.transfer_walk_meters,
+            "max_single_transfer_walk_meters": ev.max_single_transfer_walk_meters,
+            "egress_walk_meters": ev.egress_walk_meters,
+            "direct_walk_meters": ev.direct_walk_meters,
+            "total_fare": ev.total_fare,
+            "transfers": ev.transfers,
+            "confidence_score": ev.confidence_score,
+            "fare_type": ev.fare_type,
+            "verification_status": ev.verification_status,
+            "is_walk_only": ev.is_walk_only,
+            "leg_count": ev.leg_count,
         }

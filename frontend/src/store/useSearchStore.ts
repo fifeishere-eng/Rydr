@@ -6,7 +6,7 @@ import { isDemoFallbackAllowed } from './useSettingsStore';
 import { Analytics } from '../utils/analytics';
 import { MOCK_TRANSIT_ENV } from '../utils/mock-data';
 import {
-  isLikelyNetworkOfflineError,
+  classifyApiRequestError,
   normalizeSearchResult,
   ResolveAddressOutcome,
   resolveTypedAddressQuery,
@@ -69,6 +69,7 @@ export interface SearchResult {
   is_transit_stop?: boolean;
   bus_stop_id?: string | null;
   isDemoData?: boolean;
+  service_area_status?: 'valid' | 'outside_service_area' | 'invalid_coordinates' | string;
 }
 
 export type SearchProviderStatus =
@@ -80,6 +81,12 @@ export type SearchProviderStatus =
   | 'disabled'
   | 'offline';
 
+export type SearchServiceAreaStatus =
+  | 'valid'
+  | 'outside_service_area'
+  | 'unresolved'
+  | 'invalid_coordinates';
+
 interface CachedSearchEntry {
   suggestions: SearchResult[];
   savedLocations: SearchResult[];
@@ -90,6 +97,8 @@ interface CachedSearchEntry {
   housenumberMatched: boolean | null;
   spellingCorrected: boolean | null;
   attribution: string | null;
+  serviceAreaStatus: SearchServiceAreaStatus;
+  serviceAreaMessage: string | null;
   cachedAt: number;
 }
 
@@ -110,6 +119,8 @@ interface SearchState {
   housenumberMatched: boolean | null;
   spellingCorrected: boolean | null;
   attribution: string | null;
+  serviceAreaStatus: SearchServiceAreaStatus;
+  serviceAreaMessage: string | null;
   errorMessage: string | null;
 
   setQuery: (query: string, biasCoords?: { latitude: number; longitude: number } | null) => void;
@@ -168,6 +179,8 @@ export const useSearchStore = create<SearchState>((set, get) => {
         housenumberMatched: null,
         spellingCorrected: null,
         attribution: null,
+        serviceAreaStatus: 'valid',
+        serviceAreaMessage: null,
         errorMessage: null,
         isOffline: false,
       });
@@ -191,6 +204,8 @@ export const useSearchStore = create<SearchState>((set, get) => {
         housenumberMatched: cached.housenumberMatched,
         spellingCorrected: cached.spellingCorrected,
         attribution: cached.attribution,
+        serviceAreaStatus: cached.serviceAreaStatus,
+        serviceAreaMessage: cached.serviceAreaMessage,
         errorMessage: null,
       });
       Analytics.logEvent('Autocomplete_Displayed', {
@@ -239,6 +254,9 @@ export const useSearchStore = create<SearchState>((set, get) => {
         typeof data.spelling_corrected === 'boolean' ? data.spelling_corrected : null;
       const attribution: string | null =
         data.attribution || suggestions.find((s) => s.attribution)?.attribution || null;
+      const serviceAreaStatus: SearchServiceAreaStatus = (data.service_area_status ||
+        (suggestions.length > 0 ? 'valid' : 'unresolved')) as SearchServiceAreaStatus;
+      const serviceAreaMessage: string | null = data.service_area_message || null;
 
       if (providerStatus === 'ok' || providerStatus === 'local_only') {
         searchCache[cacheKey] = {
@@ -251,6 +269,8 @@ export const useSearchStore = create<SearchState>((set, get) => {
           housenumberMatched,
           spellingCorrected,
           attribution,
+          serviceAreaStatus,
+          serviceAreaMessage,
           cachedAt: Date.now(),
         };
       }
@@ -269,19 +289,17 @@ export const useSearchStore = create<SearchState>((set, get) => {
         housenumberMatched,
         spellingCorrected,
         attribution,
+        serviceAreaStatus,
+        serviceAreaMessage,
         errorMessage: null,
       });
     } catch (error: any) {
-      if (
-        seq !== requestSequence ||
-        error?.name === 'AbortError' ||
-        error?.name === 'CanceledError' ||
-        error?.code === 'ERR_CANCELED'
-      ) {
+      const classified = classifyApiRequestError(error);
+      if (seq !== requestSequence || classified.kind === 'canceled') {
         return;
       }
 
-      const offline = isLikelyNetworkOfflineError(error);
+      const offline = classified.isOffline;
       const allowDemo = isDemoFallbackAllowed();
 
       if (allowDemo && offline) {
@@ -320,25 +338,51 @@ export const useSearchStore = create<SearchState>((set, get) => {
           housenumberMatched: null,
           spellingCorrected: null,
           attribution: null,
+          serviceAreaStatus: 'valid',
+          serviceAreaMessage: null,
           errorMessage: null,
         });
       } else {
+        const nextStatus: SearchProviderStatus =
+          classified.kind === 'device_offline'
+            ? 'offline'
+            : classified.kind === 'rate_limited'
+              ? 'rate_limited'
+              : 'unavailable';
+        let nextMessage =
+          'Address search is temporarily unavailable. Please try again or pick a location on the map.';
+        if (classified.kind === 'device_offline') {
+          nextMessage =
+            'No internet connection. Connect to search addresses or choose a point on the map.';
+        } else if (classified.kind === 'rate_limited') {
+          nextMessage =
+            'Too many address searches in a short time. Wait a moment and try again, or pick on the map.';
+        } else if (classified.kind === 'request_timeout') {
+          nextMessage =
+            'Address search timed out before the server responded. Try again or pick a location on the map.';
+        } else if (classified.kind === 'server_error' || classified.kind === 'gateway_unavailable') {
+          nextMessage =
+            'Rydr hit a temporary server error while searching. Please try again or pick a location on the map.';
+        } else if (classified.kind === 'service_unreachable') {
+          nextMessage =
+            'Could not reach the Rydr address service right now. Please try again or pick a location on the map.';
+        }
         set({
           suggestions: [],
           isSearching: false,
           hasCompletedQuery: true,
           isDemoFallback: false,
           isOffline: offline,
-          providerStatus: offline ? 'offline' : 'unavailable',
+          providerStatus: nextStatus,
           providerMessage: null,
           resolutionNote: null,
           matchedQuery: null,
           housenumberMatched: null,
           spellingCorrected: null,
           attribution: null,
-          errorMessage: offline
-            ? 'No internet connection. Connect to search addresses or choose a point on the map.'
-            : 'Address search is temporarily unavailable. Please try again or pick a location on the map.',
+          serviceAreaStatus: 'unresolved',
+          serviceAreaMessage: null,
+          errorMessage: nextMessage,
         });
       }
     }
@@ -361,6 +405,8 @@ export const useSearchStore = create<SearchState>((set, get) => {
     housenumberMatched: null,
     spellingCorrected: null,
     attribution: null,
+    serviceAreaStatus: 'valid',
+    serviceAreaMessage: null,
     errorMessage: null,
 
     setQuery: (newQuery: string, biasCoords = null) => {
@@ -388,6 +434,8 @@ export const useSearchStore = create<SearchState>((set, get) => {
           housenumberMatched: null,
           spellingCorrected: null,
           attribution: null,
+          serviceAreaStatus: 'valid',
+          serviceAreaMessage: null,
           errorMessage: null,
           isOffline: false,
         });
@@ -437,6 +485,8 @@ export const useSearchStore = create<SearchState>((set, get) => {
         housenumberMatched: null,
         spellingCorrected: null,
         attribution: null,
+        serviceAreaStatus: 'valid',
+        serviceAreaMessage: null,
         errorMessage: null,
         isOffline: false,
       });

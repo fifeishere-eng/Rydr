@@ -27,9 +27,10 @@ logger = logging.getLogger(__name__)
 VERIFICATION_TRUST_RANK = {
     "disputed": 0,
     "unverified": 1,
-    "estimated": 2,
-    "provider_supplied": 3,
-    "verified": 4,
+    "community_submitted": 2,
+    "estimated": 3,
+    "provider_supplied": 4,
+    "verified": 5,
 }
 
 

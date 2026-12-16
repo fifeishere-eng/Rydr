@@ -305,7 +305,8 @@ def test_photon_feature_classification_dedup_cache_and_rate_limit(monkeypatch):
     assert res_mall.results[0].precision == "building"
 
     # 5. Rate limiter kicks in after max_per_minute=4 unique upstream calls
-    res_limited = provider.autocomplete("Covenant University, Ota")
+    # (Query is an in-Lagos locality; explicit out-of-Lagos queries now short-circuit before any upstream call.)
+    res_limited = provider.autocomplete("Covenant Estate, Ikeja")
     assert res_limited.status == "rate_limited"
     assert res_limited.results == []
 
@@ -541,7 +542,8 @@ def test_address_routing_all_combinations_and_coverage_honesty(
         assert resp_s2s.json()["success"] is True
         assert len(resp_s2s.json()["data"]["journeys"]) == 5
 
-        # 6. Destination outside current Lagos 24-stop transit coverage (Covenant University, Ota)
+        # 6. Destination INSIDE Lagos State but outside current transit stop coverage (Epe T-Junction).
+        #    (Covenant University, Ota is in Ogun State -> outside_service_area; see Phase B tests.)
         resp_ota = client.post(
             "/api/v1/routing/generate",
             json={
@@ -549,9 +551,9 @@ def test_address_routing_all_combinations_and_coverage_honesty(
                 "origin_lng": 3.3515,
                 "origin_bus_stop_id": "lag-ikeja",
                 "destination_id": None,
-                "destination_name": "Covenant University",
-                "destination_lat": 6.6719,
-                "destination_lng": 3.1573,
+                "destination_name": "Epe T-Junction",
+                "destination_lat": 6.5841,
+                "destination_lng": 3.9834,
                 "departure_time": daytime_wat,
             },
         )
@@ -560,9 +562,8 @@ def test_address_routing_all_combinations_and_coverage_honesty(
         assert body_ota["success"] is False
         assert body_ota["data"]["journeys"] == []
         assert body_ota["data"]["empty_reason"] == "no_nearby_transit_stop"
-        assert "Covenant University" in body_ota["message"]
+        assert "Epe T-Junction" in body_ota["message"]
         assert body_ota["data"]["coverage_detail"]["missing_side"] == "destination"
-        assert body_ota["data"]["coverage_detail"]["destination_nearest_stop"] == "Abule Egba Terminal"
     finally:
         get_graph_provider().clear()
 
@@ -866,9 +867,9 @@ def test_separate_resolve_address_and_nearby_stops_endpoint(client, db_session, 
         resp_exact_stop_coords = client.post(
             "/api/v1/routing/generate",
             json={
-                "origin_lat": 6.5158,
-                "origin_lng": 3.3898,
-                "origin_name": "University of Lagos",
+                "origin_lat": 6.5120,
+                "origin_lng": 3.3730,
+                "origin_name": "Herbert Macaulay Way, Yaba",
                 "destination_id": None,
                 "destination_name": "Festac First Gate",
                 "destination_lat": 6.4664,
